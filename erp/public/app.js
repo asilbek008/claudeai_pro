@@ -11,7 +11,7 @@ function h(tag, props = {}, ...children) {
     else if (k in el) el[k] = v;
     else el.setAttribute(k, v);
   }
-  el.append(...children.flat().filter((c) => c != null && c !== false));
+  el.append(...children.flat(Infinity).filter((c) => c != null && c !== false));
   return el;
 }
 
@@ -49,6 +49,10 @@ const WORDS = {
 const TYPE_NAMES = { shop: "Do'kon / savdo", service: 'Xizmat ko‘rsatish', production: 'Ishlab chiqarish', education: "O'quv markazi", restaurant: 'Restoran / kafe', other: 'Boshqa' };
 const METHOD_OPTIONS = [['cash', 'Naqd'], ['card', 'Karta'], ['transfer', "O'tkazma"]];
 let returning = null; // qaytarish oynasi ochilgan sotuv raqami
+let buyer = ''; // savatdagi mijoz
+let buy = []; // xarid savati
+let editing = null; // tahrirlanayotgan mahsulot
+let statement = null; // hisob varaqasi ochilgan mijoz
 const words = () => WORDS[state.business_type] ?? WORDS.other;
 const can = (perm) => state.user.perms.includes(perm);
 const isSuper = () => state.user.role === 'superadmin';
@@ -72,6 +76,42 @@ const table = (heads, rows) => h('div', { className: 'scroll' }, rows.length
   ? h('table', {}, h('tr', {}, heads.map((t) => h('th', {}, t))), rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, c)))))
   : h('p', {}, "Hozircha ma'lumot yo'q"));
 const btn = (text, onClick) => h('button', { type: 'button', className: 'ghost', onclick: () => run(onClick) }, text);
+
+// Jadval qatorlarini yozilgan matn bo'yicha saralaydi.
+function searchable(content) {
+  return [h('input', { type: 'search', placeholder: 'Qidirish…', className: 'search', oninput: (e) => {
+    const q = e.target.value.toLowerCase();
+    content.querySelectorAll('tr').forEach((tr, i) => { if (i) tr.hidden = !tr.textContent.toLowerCase().includes(q); });
+  } }), content];
+}
+
+// Mahsulot tanlash: qidiruv, ro'yxat va birlik.
+function picker(products, label, extra, submit, onSubmit) {
+  const list = h('select', { name: 'id', required: true });
+  const unit = h('select', { name: 'unit' });
+  const units = () => {
+    const p = products.find((x) => x.id === Number(list.value));
+    unit.replaceChildren(...(!p ? [] : [h('option', { value: 'base' }, p.unit),
+      p.alt_unit && h('option', { value: 'alt' }, `${p.alt_unit} (= ${p.alt_factor} ${p.unit})`)].filter(Boolean)));
+  };
+  const fill = (q) => {
+    list.replaceChildren(...products.filter((p) => p.name.toLowerCase().includes(q.toLowerCase()))
+      .map((p) => h('option', { value: p.id }, label(p))));
+    units();
+  };
+  list.addEventListener('change', units);
+  fill('');
+  return form([
+    h('label', {}, 'Qidirish', h('input', { type: 'search', placeholder: 'Nomi…', oninput: (e) => fill(e.target.value) })),
+    h('label', {}, 'Mahsulot', list),
+    h('label', {}, 'Birlik', unit),
+    field('Miqdor', 'qty', { type: 'number', step: '0.001', min: '0.001', value: '1' }),
+    extra,
+  ], submit, (data) => onSubmit(products.find((p) => p.id === Number(data.id)), data));
+}
+
+const amountOf = (c) => Math.round(c.qty * (c.unit === 'alt' ? c.p.alt_factor : 1) * 1000) / 1000;
+const unitName = (c) => (c.unit === 'alt' ? c.p.alt_unit : c.p.unit);
 
 const PAGES = {
   dashboard: { title: () => 'Dashboard', async view() {
@@ -107,7 +147,10 @@ const PAGES = {
       sells ? [api('/products'), api('/customers'), api('/sales')] : [[], [], api('/sales')]);
     const { current } = await api('/shifts').catch(() => ({ current: null }));
     const lines = returning ? await api(`/sales/${returning}`) : null;
-    const total = cart.reduce((s, c) => s + Math.round(c.price * c.qty), 0);
+    const who = customers.find((c) => c.id === Number(buyer));
+    const priceOf = (p) => (who?.wholesale && p.wholesale_price) || p.price;
+    const lineOf = (c) => Math.round(priceOf(c.p) * amountOf(c));
+    const total = cart.reduce((s, c) => s + lineOf(c), 0);
     return [
       card(current ? `Smena ochiq — kassada ${sum(current.cash)}` : 'Smena yopiq (naqd savdo uchun oching)', current
         ? form([field('Kassada sanalgan pul', 'counted_cash', { type: 'number', min: '0' })], 'Smenani yopish', async (data) => {
@@ -130,24 +173,32 @@ const PAGES = {
           toast(res.refund ? `Mijozga qaytaring: ${sum(res.refund)}` : 'Qarzdan ayirildi');
         }),
         btn('Yopish', async () => { returning = null; await render(); })),
-      sells && card('Savatga qo‘shish', products.length ? form([
-        select('Nomi', 'id', products.map((p) => [p.id, `${p.name} — ${sum(p.price)}${p.kind === 'goods' ? ` (${p.stock} ${p.unit})` : ''}`])),
-        field('Miqdor', 'qty', { type: 'number', step: '0.001', min: '0.001', value: '1' }),
-      ], "Qo'shish", async ({ id, qty }) => {
-        const p = products.find((x) => x.id === Number(id));
-        cart.push({ product_id: p.id, name: p.name, price: p.price, qty: Number(qty) });
-        await render();
-      }) : h('p', {}, `Avval "${words()[0]}" bo'limida qo'shing.`)),
+      sells && card('Savatga qo‘shish', products.length
+        ? picker(products, (p) => `${p.name} — ${sum(priceOf(p))}${p.kind === 'goods' ? ` (${p.stock} ${p.unit})` : ''}`,
+          [], "Qo'shish", async (p, { qty, unit }) => { if (p) cart.push({ p, unit, qty: Number(qty) }); await render(); })
+        : h('p', {}, `Avval "${words()[0]}" bo'limida qo'shing.`)),
+      sells && card('Mijoz', form([
+        h('label', {}, 'Tanlang', (() => {
+          const el = h('select', { onchange: (e) => { buyer = e.target.value; run(render); } },
+            h('option', { value: '' }, '— tanlanmagan —'),
+            customers.map((c) => h('option', { value: c.id }, `${c.name}${c.wholesale ? ' (ulgurji)' : ''}`)));
+          el.value = buyer;
+          return el;
+        })()),
+      ], 'OK', async () => render()),
+      who && h('p', {}, `Qarzi: ${sum(who.debt)}${who.credit_limit == null ? '' : ` · limit: ${sum(who.credit_limit)}`}`,
+        who.overdue > 0 && h('span', { className: 'low' }, ` · muddati o'tgan: ${sum(who.overdue)}`))),
       cart.length > 0 && card(`Savat — ${sum(total)}`,
-        table(['Nomi', 'Miqdor', 'Summa', ''], cart.map((c, i) => [c.name, c.qty, sum(c.price * c.qty),
+        table(['Nomi', 'Miqdor', 'Summa', ''], cart.map((c, i) => [c.p.name, `${c.qty} ${unitName(c)}`, sum(lineOf(c)),
           btn('✕', async () => { cart.splice(i, 1); await render(); })])),
         form([
-          select('Mijoz', 'customer_id', [['', '— tanlanmagan —'], ...customers.map((c) => [c.id, c.name])]),
           field("To'langan summa", 'paid', { type: 'number', min: '0', max: String(total), value: String(total) }),
           select("To'lov turi", 'method', METHOD_OPTIONS),
-        ], 'Rasmiylashtirish', async ({ customer_id, paid, method }) => {
-          await api('/sales', 'POST', { customer_id, method, paid: Number(paid), items: cart.map(({ product_id, qty }) => ({ product_id, qty })) });
+        ], 'Rasmiylashtirish', async ({ paid, method }) => {
+          await api('/sales', 'POST', { customer_id: buyer, method, paid: Number(paid),
+            items: cart.map((c) => ({ product_id: c.p.id, qty: c.qty, unit: c.unit })) });
           cart = [];
+          buyer = '';
           await render();
         })),
       card('Tarix', table(['№', 'Vaqt', 'Tarkibi', 'Mijoz', 'Summa', 'Qarz', ''], sales.map((s) => {
@@ -180,41 +231,121 @@ const PAGES = {
 
   products: { title: () => words()[0], perms: ['sales.create', 'products.manage', 'stock.manage'], async view() {
     const products = await api('/products');
+    const edit = products.find((p) => p.id === editing);
+    const defaultKind = ['service', 'education'].includes(state.business_type) ? 'service' : 'goods';
+    const num = (label, name, value, step = '1') => field(label, name, { type: 'number', min: '0', step, value: String(value ?? 0) });
     return [
-      can('products.manage') && card("Yangi qo'shish", form([
-        field('Nomi', 'name'),
-        select('Turi', 'kind', [['goods', 'Tovar (omborda)'], ['service', 'Xizmat']], state.business_type === 'service' || state.business_type === 'education' ? 'service' : 'goods'),
-        field('Birlik', 'unit', { value: 'dona' }),
-        field('Sotuv narxi', 'price', { type: 'number', min: '0' }),
-        field('Tannarx', 'cost', { type: 'number', min: '0', value: '0' }),
-        field('Minimal qoldiq', 'min_stock', { type: 'number', min: '0', step: '0.001', value: '0' }),
-      ], 'Saqlash', async (data) => { await api('/products', 'POST', data); await render(); })),
-      card('Ro‘yxat', table(['Nomi', 'Narx', 'Qoldiq', ''], products.map((p) => [p.name, sum(p.price),
-        p.kind === 'service' ? 'Xizmat' : h('span', { className: p.stock <= p.min_stock ? 'low' : '' }, `${p.stock} ${p.unit}`),
+      can('products.manage') && card(edit ? `Tahrirlash: ${edit.name}` : "Yangi qo'shish", form([
+        field('Nomi', 'name', { value: edit?.name ?? '' }),
+        !edit && select('Turi', 'kind', [['goods', 'Tovar (omborda)'], ['service', 'Xizmat']], defaultKind),
+        field('Asosiy birlik', 'unit', { value: edit?.unit ?? 'dona' }),
+        num('Sotuv narxi', 'price', edit?.price),
+        num('Ulgurji narx (0 — yo‘q)', 'wholesale_price', edit?.wholesale_price),
+        num('Tannarx', 'cost', edit?.cost),
+        num('Minimal qoldiq', 'min_stock', edit?.min_stock, '0.001'),
+        field("Qo'shimcha birlik (ixtiyoriy)", 'alt_unit', { required: false, value: edit?.alt_unit ?? '', placeholder: 'quti, tonna' }),
+        field('1 qo‘shimcha = nechta asosiy', 'alt_factor', { required: false, type: 'number', min: '0.001', step: '0.001', value: String(edit?.alt_factor || '') }),
+      ], 'Saqlash', async (data) => {
+        await api(edit ? `/products/${edit.id}` : '/products', edit ? 'PUT' : 'POST', edit ? { ...data, kind: edit.kind } : data);
+        editing = null;
+        await render();
+      }), edit && btn('Bekor', async () => { editing = null; await render(); })),
+      card('Ro‘yxat', searchable(table(['Nomi', 'Narx', 'Qoldiq', ''], products.map((p) => [p.name,
+        p.wholesale_price ? `${sum(p.price)} / ulgurji ${sum(p.wholesale_price)}` : sum(p.price),
+        p.kind === 'service' ? 'Xizmat' : h('span', { className: p.stock <= p.min_stock ? 'low' : '' },
+          `${p.stock} ${p.unit}${p.alt_unit ? ` (${Math.round((p.stock / p.alt_factor) * 100) / 100} ${p.alt_unit})` : ''}`),
         [
           can('stock.manage') && p.kind === 'goods' && btn('Kirim / chiqim', async () => {
             const qty = prompt("Miqdor (chiqim uchun manfiy son)");
             if (qty) { await api(`/products/${p.id}/stock`, 'POST', { qty: Number(qty.replace(',', '.')) }); await render(); }
           }),
           can('products.manage') && [
-            btn('Narx', async () => {
-              const price = prompt('Yangi narx', String(p.price));
-              if (price) { await api(`/products/${p.id}`, 'PUT', { ...p, price: Number(price) }); await render(); }
-            }),
+            btn('Tahrirlash', async () => { editing = p.id; await render(); window.scrollTo(0, 0); }),
             btn("O'chirish", async () => {
               if (confirm(`"${p.name}" ro'yxatdan olinsinmi?`)) { await api(`/products/${p.id}`, 'DELETE', {}); await render(); }
             }),
           ],
-        ]]))),
+        ]])))),
     ];
   } },
 
-  customers: { title: () => words()[1], perms: ['sales.create', 'customers.manage'], async view() {
+  customers: { title: () => words()[1], perms: ['sales.create', 'customers.manage', 'customers.credit'], async view() {
     const customers = await api('/customers');
+    const account = statement ? await api(`/customers/${statement}`) : null;
+    let balance = 0;
+    const credit = (c) => can('customers.credit') && [
+      select('Narx turi', 'wholesale', [['', 'Chakana'], ['1', 'Ulgurji']], c?.wholesale ? '1' : ''),
+      field("Qarz limiti (bo'sh — cheksiz)", 'credit_limit', { required: false, type: 'number', min: '0', value: String(c?.credit_limit ?? '') }),
+      field('Qarz muddati (kun)', 'due_days', { type: 'number', min: '0', value: String(c?.due_days ?? 30) }),
+    ];
+    const target = can('customers.credit') && customers.find((c) => c.id === editing);
     return [
-      can('customers.manage') && card("Yangi qo'shish", form([field('Ism', 'name'), field('Telefon', 'phone', { required: false, type: 'tel' })],
+      account && card(`Hisob varaqasi: ${account.name} — qarz ${sum(account.debt)}`,
+        table(['Vaqt', 'Amal', 'Summa', 'Qoldiq', 'Muddat'], account.rows.map((r) => {
+          balance += r.amount;
+          return [when(r.created), r.label, sum(r.amount), sum(balance), r.due ?? ''];
+        })),
+        btn('Chop etish', async () => window.print()),
+        btn('Yopish', async () => { statement = null; await render(); })),
+      target && card(`Shartlar: ${target.name}`, form(credit(target), 'Saqlash', async (data) => {
+        await api(`/customers/${target.id}`, 'PUT', data);
+        editing = null;
+        await render();
+      })),
+      can('customers.manage') && card("Yangi qo'shish", form([field('Ism', 'name'), field('Telefon', 'phone', { required: false, type: 'tel' }), credit()],
         'Saqlash', async (data) => { await api('/customers', 'POST', data); await render(); })),
-      card('Ro‘yxat', table(['Ism', 'Telefon', 'Qarz'], customers.map((c) => [c.name, c.phone || '—', c.debt ? h('span', { className: 'low' }, sum(c.debt)) : '—']))),
+      card('Ro‘yxat', searchable(table(['Ism', 'Telefon', 'Qarz', 'Limit', ''], customers.map((c) => [
+        `${c.name}${c.wholesale ? ' (ulgurji)' : ''}`, c.phone || '—',
+        c.debt ? h('span', { className: 'low' }, sum(c.debt), c.overdue > 0 && ` (muddati o'tgan: ${sum(c.overdue)})`) : '—',
+        c.credit_limit == null ? '—' : sum(c.credit_limit),
+        [
+          btn('Varaqa', async () => { statement = c.id; await render(); window.scrollTo(0, 0); }),
+          can('customers.credit') && btn('Shartlar', async () => { editing = c.id; await render(); window.scrollTo(0, 0); }),
+        ]])))),
+    ];
+  } },
+
+  purchases: { title: () => 'Xaridlar', perms: ['purchases.manage'], async view() {
+    const [products, suppliers, purchases] = await Promise.all([api('/products'), api('/suppliers'), api('/purchases')]);
+    const goods = products.filter((p) => p.kind === 'goods');
+    const total = buy.reduce((s, c) => s + Math.round(c.price * c.qty), 0);
+    return [
+      card('Yetkazib beruvchi qo‘shish', form([field('Nomi', 'name'), field('Telefon', 'phone', { required: false, type: 'tel' })],
+        'Saqlash', async (data) => { await api('/suppliers', 'POST', data); await render(); })),
+      card('Kirim qilinadigan tovar', goods.length
+        ? picker(goods, (p) => `${p.name} (${p.stock} ${p.unit})`, field('1 birlik kirim narxi', 'price', { type: 'number', min: '0' }),
+          "Qo'shish", async (p, { qty, unit, price }) => { if (p) buy.push({ p, unit, qty: Number(qty), price: Number(price) }); await render(); })
+        : h('p', {}, `Avval "${words()[0]}" bo'limida tovar qo'shing.`)),
+      buy.length > 0 && card(`Xarid — ${sum(total)}`,
+        table(['Nomi', 'Miqdor', 'Summa', ''], buy.map((c, i) => [c.p.name, `${c.qty} ${unitName(c)}`, sum(c.price * c.qty),
+          btn('✕', async () => { buy.splice(i, 1); await render(); })])),
+        suppliers.length ? form([
+          select('Yetkazib beruvchi', 'supplier_id', suppliers.map((x) => [x.id, x.name])),
+          field("To'langan summa", 'paid', { type: 'number', min: '0', max: String(total), value: String(total) }),
+          select("To'lov turi", 'method', METHOD_OPTIONS),
+        ], 'Kirim qilish', async ({ supplier_id, paid, method }) => {
+          await api('/purchases', 'POST', { supplier_id, paid: Number(paid), method,
+            items: buy.map((c) => ({ product_id: c.p.id, qty: c.qty, unit: c.unit, price: c.price })) });
+          buy = [];
+          await render();
+        }) : h('p', {}, 'Avval yetkazib beruvchi qo‘shing.')),
+      card('Yetkazib beruvchilar', table(['Nomi', 'Telefon', 'Bizning qarz'],
+        suppliers.map((x) => [x.name, x.phone || '—', x.debt ? h('span', { className: 'low' }, sum(x.debt)) : '—']))),
+      card('Xaridlar tarixi', table(['№', 'Vaqt', 'Kimdan', 'Tarkibi', 'Summa', 'Qarz', ''], purchases.map((p) => {
+        const debt = p.total - p.paid;
+        const done = p.status === 'done';
+        return [p.id, when(p.created), p.supplier, p.items, sum(p.total),
+          done ? (debt ? h('span', { className: 'low' }, sum(debt)) : '—') : 'Bekor qilingan',
+          done && [
+            debt > 0 && btn("To'lash", async () => {
+              const amount = prompt("Naqd to'lov summasi", String(debt));
+              if (amount) { await api(`/purchases/${p.id}/payments`, 'POST', { amount: Number(amount) }); await render(); }
+            }),
+            btn('Bekor qilish', async () => {
+              if (confirm(`№${p.id} xarid bekor qilinsinmi?`)) { await api(`/purchases/${p.id}/cancel`, 'POST', {}); await render(); }
+            }),
+          ]];
+      }))),
     ];
   } },
 
@@ -316,8 +447,8 @@ async function render() {
   if (id !== renderId) return;
   root.replaceChildren(h('div', { className: 'layout' },
     h('nav', {}, h('h2', {}, state.business_name),
-      allowed.map(([k, p]) => h('button', { className: k === page ? 'active' : '', onclick: () => { page = k; run(render); } }, p.title())),
-      btn('Chiqish', async () => { await api('/logout', 'POST', {}); cart = []; returning = null; page = 'dashboard'; await start(); })),
+      allowed.map(([k, p]) => h('button', { className: k === page ? 'active' : '', onclick: () => { page = k; editing = null; statement = null; run(render); } }, p.title())),
+      btn('Chiqish', async () => { await api('/logout', 'POST', {}); cart = []; buy = []; buyer = ''; editing = null; statement = null; returning = null; page = 'dashboard'; await start(); })),
     h('main', {}, h('h1', {}, current.title()), content.filter(Boolean))));
 }
 

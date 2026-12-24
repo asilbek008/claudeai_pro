@@ -84,18 +84,80 @@ function find(db, table, id) {
 
 function productInput(body) {
   const kind = body.kind === 'service' ? 'service' : 'goods';
+  const altUnit = str(body.alt_unit, "Qo'shimcha birlik", { max: 20, required: false });
   return [
     str(body.name, 'Nomi'), kind, str(body.unit || 'dona', 'Birlik', { max: 20 }),
     money(body.price, 'Narx'), money(body.cost || 0, 'Tannarx'),
     qty(body.min_stock || 0, 'Minimal qoldiq', { min: 0 }),
+    money(body.wholesale_price || 0, 'Ulgurji narx'),
+    altUnit, altUnit ? qty(body.alt_factor, "Qo'shimcha birlik koeffitsiyenti") : 0,
   ];
 }
 
 const productOut = (p, user) => ({
-  id: p.id, name: p.name, kind: p.kind, unit: p.unit, price: p.price,
+  id: p.id, name: p.name, kind: p.kind, unit: p.unit, price: p.price, wholesale_price: p.wholesale_price,
+  alt_unit: p.alt_unit, alt_factor: p.alt_factor_m / 1000,
   stock: p.stock_m / 1000, min_stock: p.min_stock_m / 1000,
   ...(seesCost(user) ? { cost: p.cost } : {}),
 });
+
+// Kiritilgan miqdorni asosiy birlikka (mingdan bir ulushda) o'giradi.
+function baseQty(product, item) {
+  const q = qty(item.qty, product.name);
+  if (item.unit !== 'alt') return q;
+  if (!product.alt_factor_m) throw bad(`${product.name}: qo'shimcha birlik belgilanmagan`);
+  const base = Math.round((q * product.alt_factor_m) / 1000);
+  if (!Number.isSafeInteger(base) || base < 1) throw bad(`${product.name}: noto'g'ri miqdor`);
+  return base;
+}
+
+const customerDebt = (db, id) => db.prepare(
+  "SELECT COALESCE(SUM(total - returned - paid), 0) v FROM sales WHERE customer_id = ? AND status = 'done'").get(id).v;
+
+function creditInput(body) {
+  const days = body.due_days === '' || body.due_days == null ? 30 : Number(body.due_days);
+  if (!Number.isInteger(days) || days < 0 || days > 3650) throw bad("Qarz muddati noto'g'ri");
+  return [
+    body.wholesale ? 1 : 0,
+    body.credit_limit === '' || body.credit_limit == null ? null : money(body.credit_limit, 'Qarz limiti'),
+    days,
+  ];
+}
+
+function createPurchase(db, body, user) {
+  const supplier = find(db, 'suppliers', body.supplier_id);
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!items.length || items.length > 200) throw bad("Xaridda mahsulot yo'q yoki juda ko'p");
+  return tx(db, () => {
+    const lines = items.map((item) => {
+      const p = find(db, 'products', item?.product_id);
+      if (!p.active || p.kind !== 'goods') throw bad(`${p.name}: omborga kirim qilib bo'lmaydi`);
+      const q = baseQty(p, item);
+      // Narx tanlangan birlik uchun kiritiladi.
+      const total = Math.round((money(item.price, 'Kirim narxi') * qty(item.qty, p.name)) / 1000);
+      // Tannarx — o'rtacha tortilgan narx.
+      const fresh = find(db, 'products', p.id);
+      const old = Math.max(0, fresh.stock_m);
+      const cost = Math.round((old * fresh.cost + total * 1000) / (old + q));
+      db.prepare('UPDATE products SET stock_m = stock_m + ?, cost = ? WHERE id = ?').run(q, cost, p.id);
+      return { p, q, total };
+    });
+    const total = lines.reduce((sum, l) => sum + l.total, 0);
+    const paid = money(body.paid ?? total, "To'lov");
+    if (paid > total) throw bad("To'lov summadan katta");
+    const id = Number(db.prepare('INSERT INTO purchases (supplier_id, total, paid, user_id) VALUES (?, ?, ?, ?)')
+      .run(supplier.id, total, paid, user.id).lastInsertRowid);
+    for (const l of lines) {
+      db.prepare('INSERT INTO purchase_items (purchase_id, product_id, name, qty_m, total) VALUES (?, ?, ?, ?, ?)')
+        .run(id, l.p.id, l.p.name, l.q, l.total);
+      db.prepare('INSERT INTO stock_moves (product_id, qty_m, note, user_id) VALUES (?, ?, ?, ?)')
+        .run(l.p.id, l.q, `Xarid #${id}`, user.id);
+    }
+    if (paid) db.prepare('INSERT INTO supplier_payments (purchase_id, amount, method, user_id) VALUES (?, ?, ?, ?)')
+      .run(id, paid, methodInput(body.method), user.id);
+    return { id, total, paid };
+  });
+}
 
 export const METHODS = ['cash', 'card', 'transfer'];
 
@@ -157,15 +219,18 @@ function doneSale(db, id) {
 function createSale(db, body, user) {
   const items = Array.isArray(body.items) ? body.items : [];
   if (!items.length || items.length > 200) throw bad("Savatda mahsulot yo'q yoki juda ko'p");
-  const customerId = body.customer_id ? find(db, 'customers', body.customer_id).id : null;
+  const customer = body.customer_id ? find(db, 'customers', body.customer_id) : null;
+  const customerId = customer?.id ?? null;
 
   return tx(db, () => {
     const lines = items.map((item) => {
       const p = find(db, 'products', item?.product_id);
       if (!p.active) throw bad(`${p.name} sotuvdan olingan`);
-      const q = qty(item.qty, p.name);
+      const q = baseQty(p, item);
       // Narxni faqat ruxsati borlar o'zgartiradi.
-      const price = can(user, 'sales.price') && item.price != null ? money(item.price, 'Narx') : p.price;
+      const price = can(user, 'sales.price') && item.price != null
+        ? money(item.price, 'Narx')
+        : (customer?.wholesale && p.wholesale_price) || p.price;
       if (p.kind === 'goods') {
         const res = db.prepare('UPDATE products SET stock_m = stock_m - ? WHERE id = ? AND stock_m >= ?')
           .run(q, p.id, q);
@@ -178,8 +243,15 @@ function createSale(db, body, user) {
     if (paid > total) throw bad("To'lov summadan katta");
     if (paid < total && !customerId) throw bad('Qarzga sotish uchun mijozni tanlang');
 
+    if (paid < total) {
+      const debt = customerDebt(db, customer.id) + total - paid;
+      if (customer.credit_limit != null && debt > customer.credit_limit)
+        throw bad(`Qarz limiti oshib ketadi: limit ${customer.credit_limit} so'm`);
+    }
     const saleId = Number(db.prepare('INSERT INTO sales (customer_id, total, paid, user_id) VALUES (?, ?, ?, ?)')
       .run(customerId, total, paid, user.id).lastInsertRowid);
+    if (paid < total) db.prepare("UPDATE sales SET due = date('now', 'localtime', ?) WHERE id = ?")
+      .run(`+${customer.due_days} days`, saleId);
     for (const { p, q, price } of lines) {
       db.prepare('INSERT INTO sale_items (sale_id, product_id, name, qty_m, price, cost) VALUES (?, ?, ?, ?, ?, ?)')
         .run(saleId, p.id, p.name, q, price, p.cost);
@@ -270,16 +342,18 @@ export const routes = [
 
   ['GET', '/api/dashboard', ANY, ({ db, user }) => dashboard(db, user)],
 
-  ['GET', '/api/products', ['sales.create', 'products.manage', 'stock.manage'], ({ db, user }) =>
+  ['GET', '/api/products', ['sales.create', 'products.manage', 'stock.manage', 'purchases.manage'], ({ db, user }) =>
     db.prepare('SELECT * FROM products WHERE active = 1 ORDER BY name').all().map((p) => productOut(p, user))],
   ['POST', '/api/products', ['products.manage'], ({ db, body }) => {
-    const r = db.prepare('INSERT INTO products (name, kind, unit, price, cost, min_stock_m) VALUES (?, ?, ?, ?, ?, ?)')
+    const r = db.prepare(`INSERT INTO products (name, kind, unit, price, cost, min_stock_m, wholesale_price, alt_unit, alt_factor_m)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(...productInput(body));
     return { id: Number(r.lastInsertRowid) };
   }],
   ['PUT', '/api/products/:id', ['products.manage'], ({ db, body, params }) => {
     const p = find(db, 'products', params.id);
-    db.prepare('UPDATE products SET name = ?, kind = ?, unit = ?, price = ?, cost = ?, min_stock_m = ? WHERE id = ?')
+    db.prepare(`UPDATE products SET name = ?, kind = ?, unit = ?, price = ?, cost = ?, min_stock_m = ?,
+      wholesale_price = ?, alt_unit = ?, alt_factor_m = ? WHERE id = ?`)
       .run(...productInput({ ...body, kind: p.kind }), p.id);
     return { ok: true };
   }],
@@ -301,15 +375,73 @@ export const routes = [
     return { ok: true };
   }],
 
-  ['GET', '/api/customers', ['sales.create', 'customers.manage'], ({ db }) => db.prepare(`SELECT c.*,
-      COALESCE(SUM(s.total - s.returned - s.paid), 0) debt FROM customers c
-      LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'done'
+  ['GET', '/api/customers', ['sales.create', 'customers.manage', 'customers.credit'], ({ db }) => db.prepare(`SELECT c.*,
+      COALESCE(SUM(s.total - s.returned - s.paid), 0) debt,
+      COALESCE(SUM(CASE WHEN s.due < date('now', 'localtime') THEN s.total - s.returned - s.paid END), 0) overdue
+      FROM customers c LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'done'
       GROUP BY c.id ORDER BY c.name`).all()],
-  ['POST', '/api/customers', ['customers.manage'], ({ db, body }) => {
-    const r = db.prepare('INSERT INTO customers (name, phone) VALUES (?, ?)')
-      .run(str(body.name, 'Ism'), str(body.phone, 'Telefon', { max: 30, required: false }));
+  ['POST', '/api/customers', ['customers.manage'], ({ db, body, user }) => {
+    // Limit va ulgurji narxni faqat vakolati bor belgilaydi.
+    const credit = can(user, 'customers.credit') ? creditInput(body) : [0, null, 30];
+    const r = db.prepare('INSERT INTO customers (name, phone, wholesale, credit_limit, due_days) VALUES (?, ?, ?, ?, ?)')
+      .run(str(body.name, 'Ism'), str(body.phone, 'Telefon', { max: 30, required: false }), ...credit);
     return { id: Number(r.lastInsertRowid) };
   }],
+  ['PUT', '/api/customers/:id', ['customers.credit'], ({ db, body, params }) => {
+    db.prepare('UPDATE customers SET wholesale = ?, credit_limit = ?, due_days = ? WHERE id = ?')
+      .run(...creditInput(body), find(db, 'customers', params.id).id);
+    return { ok: true };
+  }],
+  // Hisob varaqasi: sotuvlar, qaytarishlar va to'lovlar vaqt tartibida.
+  ['GET', '/api/customers/:id', ['sales.create', 'customers.credit'], ({ db, params }) => {
+    const c = find(db, 'customers', params.id);
+    const rows = db.prepare(`
+      SELECT created, 'Sotuv #' || id label, total amount, due FROM sales WHERE customer_id = ?1
+      UNION ALL SELECT r.created, 'Qaytarish #' || r.sale_id, -r.amount, NULL
+        FROM returns r JOIN sales s ON s.id = r.sale_id WHERE s.customer_id = ?1
+      UNION ALL SELECT p.created, CASE WHEN p.amount > 0 THEN 'To''lov #' ELSE 'Pul qaytarildi #' END || p.sale_id, -p.amount, NULL
+        FROM payments p JOIN sales s ON s.id = p.sale_id WHERE s.customer_id = ?1
+      ORDER BY 1`).all(c.id);
+    return { name: c.name, phone: c.phone, debt: customerDebt(db, c.id), rows };
+  }],
+
+  ['GET', '/api/suppliers', ['purchases.manage'], ({ db }) => db.prepare(`SELECT s.*,
+      COALESCE(SUM(p.total - p.paid), 0) debt FROM suppliers s
+      LEFT JOIN purchases p ON p.supplier_id = s.id AND p.status = 'done'
+      GROUP BY s.id ORDER BY s.name`).all()],
+  ['POST', '/api/suppliers', ['purchases.manage'], ({ db, body }) => {
+    const r = db.prepare('INSERT INTO suppliers (name, phone) VALUES (?, ?)')
+      .run(str(body.name, 'Nomi'), str(body.phone, 'Telefon', { max: 30, required: false }));
+    return { id: Number(r.lastInsertRowid) };
+  }],
+  ['GET', '/api/purchases', ['purchases.manage'], ({ db }) => db.prepare(`SELECT p.id, p.total, p.paid, p.status, p.created,
+      s.name supplier, (SELECT group_concat(name || ' × ' || (qty_m / 1000.0), ', ')
+      FROM purchase_items WHERE purchase_id = p.id) items
+      FROM purchases p JOIN suppliers s ON s.id = p.supplier_id ORDER BY p.id DESC LIMIT 200`).all()],
+  ['POST', '/api/purchases', ['purchases.manage'], ({ db, body, user }) => createPurchase(db, body, user)],
+  ['POST', '/api/purchases/:id/payments', ['purchases.manage'], ({ db, body, params, user }) => tx(db, () => {
+    const p = find(db, 'purchases', params.id);
+    const amount = money(body.amount, 'Summa', { min: 1 });
+    if (p.status !== 'done' || amount > p.total - p.paid) throw bad('Summa qarzdan katta yoki xarid bekor qilingan');
+    db.prepare('UPDATE purchases SET paid = paid + ? WHERE id = ?').run(amount, p.id);
+    db.prepare('INSERT INTO supplier_payments (purchase_id, amount, method, user_id) VALUES (?, ?, ?, ?)')
+      .run(p.id, amount, methodInput(body.method), user.id);
+    return { ok: true };
+  })],
+  // Noto'g'ri kiritilgan xarid: tovar ombordan chiqariladi. Tannarx qayta hisoblanmaydi.
+  ['POST', '/api/purchases/:id/cancel', ['purchases.manage'], ({ db, params, user }) => tx(db, () => {
+    const p = find(db, 'purchases', params.id);
+    if (p.status !== 'done') throw bad('Xarid allaqachon bekor qilingan');
+    for (const i of db.prepare('SELECT * FROM purchase_items WHERE purchase_id = ?').all(p.id)) {
+      const res = db.prepare('UPDATE products SET stock_m = stock_m - ? WHERE id = ? AND stock_m >= ?')
+        .run(i.qty_m, i.product_id, i.qty_m);
+      if (!res.changes) throw bad(`${i.name}: sotib bo'lingan, xaridni bekor qilib bo'lmaydi`);
+      db.prepare('INSERT INTO stock_moves (product_id, qty_m, note, user_id) VALUES (?, ?, ?, ?)')
+        .run(i.product_id, -i.qty_m, `Xarid #${p.id} bekor qilindi`, user.id);
+    }
+    db.prepare("UPDATE purchases SET status = 'cancelled' WHERE id = ?").run(p.id);
+    return { ok: true };
+  })],
 
   ['GET', '/api/sales', ['sales.create', 'sales.cancel'], ({ db }) => db.prepare(`SELECT s.id, s.total, s.returned, s.paid, s.status, s.created,
       c.name customer, u.username seller,

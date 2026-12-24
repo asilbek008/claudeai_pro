@@ -148,3 +148,44 @@ test("zaxira nusxa olinadi va eskilari o'chiriladi", (t) => {
   assert.equal(copy.prepare('SELECT COUNT(*) n FROM roles').get().n, 6);
   copy.close();
 });
+
+test('birliklar, xarid, ulgurji narx va qarz limiti', async (t) => {
+  const server = createApp(openDb(':memory:'));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  let cookie = '';
+  const call = async (path, method = 'GET', body) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, {
+      method, headers: { cookie, ...(method !== 'GET' && { 'Content-Type': 'application/json' }) },
+      body: body && JSON.stringify(body),
+    });
+    cookie = res.headers.get('set-cookie')?.split(';')[0] ?? cookie;
+    return { status: res.status, data: await res.json() };
+  };
+  await call('/setup', 'POST', { business_name: 'Q', business_type: 'shop', username: 'boss', password: 'sinov-paroli' });
+  const tile = (await call('/products', 'POST', { name: 'Kafel', unit: 'm2', price: 100000, cost: 0,
+    wholesale_price: 90000, alt_unit: 'quti', alt_factor: 1.44 })).data.id;
+  const supplier = (await call('/suppliers', 'POST', { name: 'Zavod' })).data.id;
+  const buy = (qty, price, paid) => call('/purchases', 'POST',
+    { supplier_id: supplier, paid, method: 'transfer', items: [{ product_id: tile, qty, unit: 'alt', price }] });
+  assert.deepEqual((await buy(10, 86400, 0)).data, { id: 1, total: 864000, paid: 0 });
+  let [p] = (await call('/products')).data;
+  assert.equal(p.stock, 14.4);
+  assert.equal(p.cost, 60000);
+  await buy(10, 115200, 1152000);
+  [p] = (await call('/products')).data;
+  assert.equal(p.cost, 70000, "o'rtacha tannarx");
+  assert.equal((await call('/suppliers')).data[0].debt, 864000);
+  assert.equal((await call('/purchases/1/payments', 'POST', { amount: 864000, method: 'transfer' })).status, 200);
+
+  const usta = (await call('/customers', 'POST', { name: 'Usta', wholesale: '1', credit_limit: 200000, due_days: 10 })).data.id;
+  const sell = (qty) => call('/sales', 'POST', { customer_id: usta, paid: 0, items: [{ product_id: tile, qty, unit: 'alt' }] });
+  assert.equal((await sell(1)).data.total, 129600, 'ulgurji narx × 1.44');
+  assert.equal((await sell(1)).status, 400, 'limitdan oshadi');
+  assert.equal((await call('/products')).data[0].stock, 27.36, 'rad etilgan sotuv omborni o‘zgartirmaydi');
+  const account = (await call(`/customers/${usta}`)).data;
+  assert.equal(account.debt, 129600);
+  assert.ok(account.rows[0].due);
+  assert.equal((await call('/purchases/2/cancel', 'POST', {})).status, 200);
+  assert.equal((await call('/purchases/1/cancel', 'POST', {})).status, 400, 'bir qismi sotilgan');
+});

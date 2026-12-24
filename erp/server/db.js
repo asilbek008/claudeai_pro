@@ -52,6 +52,21 @@ CREATE TABLE IF NOT EXISTS returns (
   sale_item_id INTEGER NOT NULL REFERENCES sale_items(id), qty_m INTEGER NOT NULL,
   amount INTEGER NOT NULL, user_id INTEGER NOT NULL,
   created TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS suppliers (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS purchases (
+  id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+  total INTEGER NOT NULL, paid INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('done','cancelled')),
+  user_id INTEGER NOT NULL, created TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS purchase_items (
+  id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+  product_id INTEGER NOT NULL REFERENCES products(id), name TEXT NOT NULL,
+  qty_m INTEGER NOT NULL, total INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS supplier_payments (
+  id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+  amount INTEGER NOT NULL, method TEXT NOT NULL, user_id INTEGER NOT NULL,
+  created TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS expenses (
   id INTEGER PRIMARY KEY, category TEXT NOT NULL, amount INTEGER NOT NULL,
   note TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL,
@@ -67,6 +82,13 @@ export function openDb(path) {
   addColumn(db, 'sales', 'returned', 'INTEGER NOT NULL DEFAULT 0');
   addColumn(db, 'payments', 'method', "TEXT NOT NULL DEFAULT 'cash'");
   addColumn(db, 'payments', 'shift_id', 'INTEGER');
+  addColumn(db, 'products', 'wholesale_price', 'INTEGER NOT NULL DEFAULT 0'); // 0 — ulgurji narx yo'q
+  addColumn(db, 'products', 'alt_unit', "TEXT NOT NULL DEFAULT ''");
+  addColumn(db, 'products', 'alt_factor_m', 'INTEGER NOT NULL DEFAULT 0'); // 1 alt = N asosiy birlik
+  addColumn(db, 'customers', 'wholesale', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'customers', 'credit_limit', 'INTEGER'); // NULL — cheklanmagan, 0 — qarz yo'q
+  addColumn(db, 'customers', 'due_days', 'INTEGER NOT NULL DEFAULT 30');
+  addColumn(db, 'sales', 'due', 'TEXT');
   // Qaytarilganlarni ayirgandan keyingi sotuv qatorlari (hisobotlar uchun).
   db.exec(`CREATE VIEW IF NOT EXISTS sold_lines AS
     SELECT i.sale_id, i.product_id, i.name, i.price, i.cost, s.created,
@@ -76,7 +98,9 @@ export function openDb(path) {
   if (!db.prepare('SELECT 1 FROM roles LIMIT 1').get()) {
     const add = db.prepare('INSERT INTO roles VALUES (?, ?, ?)');
     for (const [key, title, perms] of DEFAULT_ROLES) add.run(key, title, JSON.stringify(perms));
+    db.prepare("INSERT OR IGNORE INTO settings VALUES ('perms_v2', '1')").run();
   }
+  grantNewPerms(db);
   return db;
 }
 
@@ -93,6 +117,18 @@ function migrate(db) {
     ALTER TABLE users_new RENAME TO users;
     UPDATE users SET role = '${SUPER}', active = 1
       WHERE id = (SELECT MIN(id) FROM users WHERE role = 'admin');`));
+}
+
+// Oldin o'rnatilgan bazada yangi ruxsatlar administrator va menejerga bir marta qo'shiladi.
+function grantNewPerms(db) {
+  if (db.prepare("SELECT 1 FROM settings WHERE key = 'perms_v2'").get()) return;
+  tx(db, () => {
+    for (const role of db.prepare("SELECT key, perms FROM roles WHERE key IN ('admin', 'manager')").all()) {
+      const perms = new Set([...JSON.parse(role.perms), 'customers.credit', 'purchases.manage']);
+      db.prepare('UPDATE roles SET perms = ? WHERE key = ?').run(JSON.stringify([...perms]), role.key);
+    }
+    db.prepare("INSERT INTO settings VALUES ('perms_v2', '1')").run();
+  });
 }
 
 function addColumn(db, table, column, type) {

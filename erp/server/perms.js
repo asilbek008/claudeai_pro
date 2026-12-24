@@ -4,6 +4,8 @@ export const PERMISSIONS = {
   'sales.price': "Sotuvda narxni o'zgartirish",
   'sales.cancel': 'Qaytarish va bekor qilish',
   'customers.manage': "Mijoz qo'shish",
+  'customers.credit': 'Qarz limiti va ulgurji narx belgilash',
+  'purchases.manage': 'Yetkazib beruvchi va xarid',
   'products.manage': 'Mahsulot, narx va tannarx',
   'stock.manage': 'Ombor kirim-chiqimi',
   'expenses.manage': 'Xarajatlar',
@@ -17,7 +19,7 @@ export const SUPER = 'superadmin';
 /** Boshlang'ich lavozimlar. Super admin ularni o'zgartirishi mumkin. */
 export const DEFAULT_ROLES = [
   ['admin', 'Administrator', Object.keys(PERMISSIONS)],
-  ['manager', 'Menejer', ['sales.create', 'sales.price', 'sales.cancel', 'customers.manage',
+  ['manager', 'Menejer', ['sales.create', 'sales.price', 'sales.cancel', 'customers.manage', 'customers.credit', 'purchases.manage',
     'products.manage', 'stock.manage', 'expenses.manage', 'profit.view']],
   ['cashier', 'Kassir', ['sales.create', 'customers.manage']],
   ['seller', 'Sotuvchi', ['sales.create']],

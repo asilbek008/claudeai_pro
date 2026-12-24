@@ -31,7 +31,11 @@ HTTPS va kirishga urinishlarni cheklash qo'shilishi shart.
   Xodim boshqaruvchi faqat o'z vakolati doirasidagi lavozimni bera oladi.
 - Mahsulot va xizmatlar, ombor kirim-chiqimi, kam qoldiq ogohlantirishi
 - Sotuv, qarzga sotish, qarzni to'lash, bekor qilish
-- Mijozlar va ularning qarzi
+- Mijozlar va ularning qarzi, qarz limiti va muddati, hisob varaqasi
+- Ulgurji narx (mijoz turiga qarab avtomatik)
+- Qo'shimcha o'lchov birligi (masalan, 1 quti = 1.44 m²)
+- Yetkazib beruvchilar va xarid: kirim tannarxni o'rtacha narx bo'yicha yangilaydi
+- Mahsulot va mijoz qidiruvi
 - To'lov turlari: naqd, karta, o'tkazma
 - Kassa smenasi: naqd pul harakati faqat ochiq smenada, yopishda farq ko'rsatiladi
 - Qisman qaytarish: avval qarz kamayadi, ortig'i mijozga qaytariladi
@@ -40,6 +44,6 @@ HTTPS va kirishga urinishlarni cheklash qo'shilishi shart.
 
 ## Keyingi bosqichlar
 
-2. Yetkazib beruvchilar va xaridlar, inventarizatsiya, chek chop etish, Excel eksport, xodimlar va ish haqi
+2. Yetkazib berish va qismlab olib ketish, smeta, inventarizatsiya, chek chop etish, Excel eksport, xodimlar va ish haqi
 3. Telegram bot, shtrix-kod, filiallar, o'zbek/rus tillari
 4. Click / Payme, elektron hisob-faktura, AI yordamchi, talab prognozi
