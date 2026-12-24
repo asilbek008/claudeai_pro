@@ -1,0 +1,33 @@
+:root { --bg:#f4f5f7; --card:#fff; --text:#1d2330; --muted:#6b7280; --line:#e3e6ea; --accent:#2f5bd7; --bad:#c0392b; }
+@media (prefers-color-scheme: dark) { :root { --bg:#12141a; --card:#1b1e27; --text:#e8eaf0; --muted:#9aa1b1; --line:#2c303c; --accent:#6d8ff0; --bad:#f08276; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
+.layout { display:flex; min-height:100vh; }
+nav { width:220px; background:var(--card); border-right:1px solid var(--line); padding:16px; display:flex; flex-direction:column; gap:4px; }
+nav h2 { font-size:16px; margin:0 0 12px; }
+nav button { text-align:left; background:none; color:var(--text); }
+nav button.active { background:var(--accent); color:#fff; }
+main { flex:1; padding:20px; min-width:0; }
+h1 { font-size:22px; margin:0 0 16px; }
+h3 { margin:0 0 10px; font-size:15px; }
+.cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-bottom:16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:16px; }
+.cards .card { margin:0; }
+.card small { color:var(--muted); display:block; }
+.card b { font-size:21px; }
+form { display:flex; flex-wrap:wrap; gap:8px; align-items:end; }
+label { display:flex; flex-direction:column; gap:3px; font-size:13px; color:var(--muted); }
+input, select { padding:8px; border:1px solid var(--line); border-radius:7px; background:var(--card); color:var(--text); font:inherit; }
+button { padding:8px 14px; border:0; border-radius:7px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+button.ghost { background:none; border:1px solid var(--line); color:var(--text); }
+.scroll { overflow-x:auto; }
+table { width:100%; border-collapse:collapse; }
+th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:500; font-size:13px; }
+.low, .error { color:var(--bad); }
+.bars { display:flex; align-items:flex-end; gap:6px; height:150px; }
+.bars div { flex:1; background:var(--accent); border-radius:4px 4px 0 0; min-height:2px; }
+.auth { max-width:360px; margin:10vh auto; }
+.auth form { flex-direction:column; align-items:stretch; }
+#toast { position:fixed; right:16px; bottom:16px; background:var(--bad); color:#fff; padding:10px 14px; border-radius:8px; }
+@media (max-width:700px) { .layout { flex-direction:column; } nav { width:100%; flex-direction:row; overflow-x:auto; border:0; } nav h2 { display:none; } nav button { white-space:nowrap; } }
