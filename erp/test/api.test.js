@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
 
@@ -63,4 +67,49 @@ test("to'liq oqim: sozlash, ombor, qarzga sotuv, bekor qilish, rollar", async (t
   assert.equal((await admin('/products')).data[0].stock, 9);
   dash = (await admin('/dashboard')).data;
   assert.equal(dash.debt, 0);
+
+  // Lavozimlar va super admin
+  const users = (await admin('/users')).data;
+  const boss = users.find((u) => u.role === 'superadmin');
+  await admin('/users', 'POST', { username: 'adm', password: 'adm-paroli', role: 'admin' });
+  await admin('/users', 'POST', { username: 'ombor', password: 'ombor-paroli', role: 'warehouse' });
+  const adm = client();
+  await adm('/login', 'POST', { username: 'adm', password: 'adm-paroli' });
+  assert.equal((await adm('/users', 'POST', { username: 'x', password: 'x-parol-123', role: 'superadmin' })).status, 403);
+  assert.equal((await adm(`/users/${boss.id}/toggle`, 'POST', {})).status, 403);
+  assert.equal((await adm(`/users/${boss.id}`, 'PUT', { password: 'yangi-parol-1' })).status, 403);
+  assert.equal((await adm('/roles', 'POST', { title: 'Y', perms: [] })).status, 403);
+
+  const store = client();
+  await store('/login', 'POST', { username: 'ombor', password: 'ombor-paroli' });
+  assert.equal((await store(`/products/${id}/stock`, 'POST', { qty: 1 })).status, 200);
+  assert.equal((await store('/sales', 'POST', { items })).status, 403);
+  assert.equal((await store('/dashboard')).data.today, undefined);
+
+  // Xodim boshqaradigan cheklangan lavozim o'zidan yuqorisini bera olmaydi
+  assert.equal((await admin('/roles', 'POST', { title: 'HR', perms: ['users.manage'] })).status, 200);
+  const hrKey = (await admin('/roles')).data.roles.find((r) => r.title === 'HR').key;
+  await admin('/users', 'POST', { username: 'hr', password: 'hr-paroli-1', role: hrKey });
+  const hr = client();
+  await hr('/login', 'POST', { username: 'hr', password: 'hr-paroli-1' });
+  assert.equal((await hr('/users', 'POST', { username: 'z', password: 'z-parol-123', role: 'admin' })).status, 403);
+  assert.equal((await admin(`/roles/${hrKey}`, 'DELETE', {})).status, 400);
+
+  // Lavozim o'zgarsa, ruxsat darhol o'zgaradi
+  await admin('/roles/warehouse', 'PUT', { title: 'Omborchi', perms: [] });
+  assert.equal((await store(`/products/${id}/stock`, 'POST', { qty: 1 })).status, 403);
+});
+
+test("eski bazadagi birinchi admin super adminga aylanadi", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'erp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'erp.db');
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('admin','manager','cashier')), active INTEGER NOT NULL DEFAULT 1);
+    INSERT INTO users VALUES (1, 'a', 'x', 'admin', 1), (2, 'b', 'x', 'admin', 1);`);
+  old.close();
+  const db = openDb(path);
+  assert.deepEqual(db.prepare('SELECT role FROM users ORDER BY id').all().map((u) => u.role), ['superadmin', 'admin']);
+  db.close();
 });

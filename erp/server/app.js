@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { routes } from './routes.js';
+import { SUPER, PERMISSIONS } from './perms.js';
 import { HttpError, bad } from './util.js';
 
 const STATIC = {
@@ -11,7 +12,7 @@ const STATIC = {
 
 const compiled = routes.map(([method, path, roles, handler]) => ({
   method, roles, handler,
-  pattern: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>\\d+)')}$`),
+  pattern: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>\\w+)')}$`),
 }));
 
 async function readBody(req) {
@@ -53,11 +54,19 @@ export function createApp(db) {
       if (!route) throw new HttpError(404, 'Topilmadi');
 
       const token = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie ?? '')?.[1] ?? '';
-      const user = db.prepare(`SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
-        WHERE s.token = ? AND s.expires > ? AND u.active = 1`).get(token, Date.now()) ?? null;
+      const row = db.prepare(`SELECT u.id, u.username, u.role, r.title, r.perms FROM sessions s
+        JOIN users u ON u.id = s.user_id LEFT JOIN roles r ON r.key = u.role
+        WHERE s.token = ? AND s.expires > ? AND u.active = 1`).get(token, Date.now());
+      const isSuper = row?.role === SUPER;
+      const user = row ? {
+        id: row.id, username: row.username, role: row.role,
+        role_title: isSuper ? 'Super admin' : row.title,
+        perms: isSuper ? Object.keys(PERMISSIONS) : JSON.parse(row.perms ?? '[]'),
+      } : null;
       if (route.roles) {
         if (!user) throw new HttpError(401, 'Avval tizimga kiring');
-        if (!route.roles.includes(user.role)) throw new HttpError(403, "Ruxsat yo'q");
+        const allowed = isSuper || !route.roles.length || route.roles.some((p) => user.perms.includes(p));
+        if (!allowed) throw new HttpError(403, "Ruxsat yo'q");
       }
       const body = req.method === 'GET' ? {} : await readBody(req);
       const setSession = (value) => res.setHeader('Set-Cookie',

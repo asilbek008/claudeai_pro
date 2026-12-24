@@ -25,6 +25,8 @@ table { width:100%; border-collapse:collapse; }
 th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
 th { color:var(--muted); font-weight:500; font-size:13px; }
 .low, .error { color:var(--bad); }
+.checks { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:6px; width:100%; }
+.checks label { flex-direction:row; align-items:center; gap:8px; color:var(--text); }
 .bars { display:flex; align-items:flex-end; gap:6px; height:150px; }
 .bars div { flex:1; background:var(--accent); border-radius:4px 4px 0 0; min-height:2px; }
 .auth { max-width:360px; margin:10vh auto; }

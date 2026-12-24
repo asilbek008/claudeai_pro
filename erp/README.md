@@ -12,7 +12,7 @@ npm start        # http://127.0.0.1:3000
 npm test
 ```
 
-Birinchi ochilganda biznes nomi, turi va administrator paroli so'raladi.
+Birinchi ochilganda biznes nomi, turi va super admin paroli so'raladi.
 Ma'lumotlar `data/erp.db` faylida saqlanadi (gitga qo'shilmaydi) — undan zaxira nusxa oling.
 
 Tizim hozircha shu kompyuterda ishlashga mo'ljallangan. Internetga chiqarishdan oldin
@@ -20,7 +20,9 @@ HTTPS va kirishga urinishlarni cheklash qo'shilishi shart.
 
 ## Tayyor (1-bosqich)
 
-- Kirish va rollar: administrator, menejer, kassir
+- Bitta super admin va lavozimlar (Administrator, Menejer, Kassir, Sotuvchi, Omborchi, Buxgalter).
+  Super admin yangi lavozim qo'shadi va har biriga ruxsatlarni belgilaydi.
+  Xodim boshqaruvchi faqat o'z vakolati doirasidagi lavozimni bera oladi.
 - Mahsulot va xizmatlar, ombor kirim-chiqimi, kam qoldiq ogohlantirishi
 - Sotuv, qarzga sotish, qarzni to'lash, bekor qilish
 - Mijozlar va ularning qarzi

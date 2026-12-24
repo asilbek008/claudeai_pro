@@ -1,11 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { tx } from './db.js';
+import { PERMISSIONS, SUPER } from './perms.js';
 import { HttpError, bad, str, money, qty, hashPassword, checkPassword } from './util.js';
 
 export const BUSINESS_TYPES = ['shop', 'service', 'production', 'education', 'restaurant', 'other'];
-const ALL = ['admin', 'manager', 'cashier'];
-const BOSS = ['admin', 'manager'];
-const ADMIN = ['admin'];
+// Marshrut ruxsati: ANY — kirgan har kim, ro'yxat — shulardan bittasi, [SUPER] — faqat super admin.
+const ANY = [];
+const can = (user, perm) => user.perms.includes(perm);
+const seesCost = (user) => can(user, 'profit.view') || can(user, 'products.manage');
 const SESSION_MS = 12 * 3600 * 1000;
 
 const settings = (db) =>
@@ -23,11 +25,47 @@ function businessInput(body) {
   return { name, type };
 }
 
+function passwordInput(value) {
+  const password = typeof value === 'string' ? value : '';
+  if (password.length < 8 || password.length > 200) throw bad("Parol kamida 8 belgidan iborat bo'lsin");
+  return password;
+}
+
 function userInput(body) {
   const username = str(body.username, 'Login', { max: 50 }).toLowerCase();
-  const password = typeof body.password === 'string' ? body.password : '';
-  if (password.length < 8 || password.length > 200) throw bad("Parol kamida 8 belgidan iborat bo'lsin");
-  return { username, password };
+  return { username, password: passwordInput(body.password) };
+}
+
+const rolePerms = (db, key) => {
+  const role = db.prepare('SELECT perms FROM roles WHERE key = ?').get(String(key));
+  return role ? JSON.parse(role.perms) : null;
+};
+
+// O'zida yo'q ruxsatni boshqaga berib bo'lmaydi; super adminga hech kim tegmaydi.
+function assertCanGrant(db, user, roleKey) {
+  if (roleKey === SUPER) throw new HttpError(403, "Super admin ustida amal bajarib bo'lmaydi");
+  const perms = rolePerms(db, roleKey);
+  if (!perms) throw bad("Lavozim topilmadi");
+  if (user.role !== SUPER && !perms.every((p) => can(user, p)))
+    throw new HttpError(403, "Bu lavozim sizning vakolatingizdan yuqori");
+}
+
+function staffTarget(db, user, id) {
+  const target = find(db, 'users', id);
+  if (target.id === user.id) throw bad("O'zingiz ustida bu amalni bajara olmaysiz");
+  assertCanGrant(db, user, target.role);
+  return target;
+}
+
+function roleInput(body) {
+  const title = str(body.title, 'Lavozim nomi', { max: 60 });
+  const perms = Array.isArray(body.perms) ? body.perms : [];
+  if (!perms.every((p) => Object.hasOwn(PERMISSIONS, p))) throw bad("Noma'lum ruxsat");
+  return [title, JSON.stringify([...new Set(perms)])];
+}
+
+function uniqueTitle(db, title, key = '') {
+  if (db.prepare('SELECT 1 FROM roles WHERE title = ? AND key <> ?').get(title, key)) throw bad('Bu nomdagi lavozim bor');
 }
 
 function newSession(db, userId) {
@@ -55,7 +93,7 @@ function productInput(body) {
 const productOut = (p, user) => ({
   id: p.id, name: p.name, kind: p.kind, unit: p.unit, price: p.price,
   stock: p.stock_m / 1000, min_stock: p.min_stock_m / 1000,
-  ...(user.role === 'cashier' ? {} : { cost: p.cost }),
+  ...(seesCost(user) ? { cost: p.cost } : {}),
 });
 
 function createSale(db, body, user) {
@@ -68,8 +106,8 @@ function createSale(db, body, user) {
       const p = find(db, 'products', item?.product_id);
       if (!p.active) throw bad(`${p.name} sotuvdan olingan`);
       const q = qty(item.qty, p.name);
-      // Kassir narxni o'zgartira olmaydi.
-      const price = user.role !== 'cashier' && item.price != null ? money(item.price, 'Narx') : p.price;
+      // Narxni faqat ruxsati borlar o'zgartiradi.
+      const price = can(user, 'sales.price') && item.price != null ? money(item.price, 'Narx') : p.price;
       if (p.kind === 'goods') {
         const res = db.prepare('UPDATE products SET stock_m = stock_m - ? WHERE id = ? AND stock_m >= ?')
           .run(q, p.id, q);
@@ -101,14 +139,18 @@ function dashboard(db, user) {
   const one = (sql) => db.prepare(sql).get();
   const today = "date(created, 'localtime') = date('now', 'localtime')";
   const month = "strftime('%Y-%m', created, 'localtime') = strftime('%Y-%m', 'now', 'localtime')";
-  const out = {
-    today: one(`SELECT COUNT(*) count, COALESCE(SUM(total), 0) total FROM sales WHERE status = 'done' AND ${today}`),
-    month_total: one(`SELECT COALESCE(SUM(total), 0) v FROM sales WHERE status = 'done' AND ${month}`).v,
-    debt: one("SELECT COALESCE(SUM(total - paid), 0) v FROM sales WHERE status = 'done'").v,
-    low_stock: db.prepare(`SELECT name, unit, stock_m / 1000.0 stock FROM products
-      WHERE active = 1 AND kind = 'goods' AND stock_m <= min_stock_m ORDER BY stock_m LIMIT 10`).all(),
-  };
-  if (user.role === 'cashier') return out;
+  const out = {};
+  const sells = can(user, 'sales.create') || can(user, 'profit.view');
+  if (sells) {
+    out.today = one(`SELECT COUNT(*) count, COALESCE(SUM(total), 0) total FROM sales WHERE status = 'done' AND ${today}`);
+    out.month_total = one(`SELECT COALESCE(SUM(total), 0) v FROM sales WHERE status = 'done' AND ${month}`).v;
+    out.debt = one("SELECT COALESCE(SUM(total - paid), 0) v FROM sales WHERE status = 'done'").v;
+  }
+  if (sells || can(user, 'products.manage') || can(user, 'stock.manage')) {
+    out.low_stock = db.prepare(`SELECT name, unit, stock_m / 1000.0 stock FROM products
+      WHERE active = 1 AND kind = 'goods' AND stock_m <= min_stock_m ORDER BY stock_m LIMIT 10`).all();
+  }
+  if (!can(user, 'profit.view')) return out;
 
   const gross = one(`SELECT COALESCE(SUM(CAST(ROUND((i.price - i.cost) * i.qty_m / 1000.0) AS INTEGER)), 0) v
     FROM sale_items i JOIN sales s ON s.id = i.sale_id
@@ -133,14 +175,14 @@ function dashboard(db, user) {
   };
 }
 
-/** [metod, yo'l, ruxsat etilgan rollar (null = ochiq), handler] */
+/** [metod, yo'l, kerakli ruxsatlardan biri (null = ochiq), handler] */
 export const routes = [
   ['GET', '/api/status', null, ({ db, user }) => {
     const s = settings(db);
     return {
       needs_setup: !db.prepare('SELECT 1 FROM users LIMIT 1').get(),
       business_name: s.business_name ?? '', business_type: s.business_type ?? 'other',
-      user: user && { username: user.username, role: user.role },
+      user: user && { id: user.id, username: user.username, role: user.role, role_title: user.role_title, perms: user.perms },
     };
   }],
   ['POST', '/api/setup', null, ({ db, body, setSession }) => {
@@ -150,8 +192,8 @@ export const routes = [
       if (db.prepare('SELECT 1 FROM users LIMIT 1').get()) throw new HttpError(409, 'Tizim allaqachon sozlangan');
       setSetting(db, 'business_name', business.name);
       setSetting(db, 'business_type', business.type);
-      return Number(db.prepare("INSERT INTO users (username, password, role) VALUES (?, ?, 'admin')")
-        .run(username, hashPassword(password)).lastInsertRowid);
+      return Number(db.prepare('INSERT INTO users (username, password, role) VALUES (?, ?, ?)')
+        .run(username, hashPassword(password), SUPER).lastInsertRowid);
     });
     setSession(newSession(db, id));
     return { ok: true };
@@ -164,32 +206,32 @@ export const routes = [
     setSession(newSession(db, user.id));
     return { ok: true };
   }],
-  ['POST', '/api/logout', ALL, ({ db, token, setSession }) => {
+  ['POST', '/api/logout', ANY, ({ db, token, setSession }) => {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
     setSession('');
     return { ok: true };
   }],
 
-  ['GET', '/api/dashboard', ALL, ({ db, user }) => dashboard(db, user)],
+  ['GET', '/api/dashboard', ANY, ({ db, user }) => dashboard(db, user)],
 
-  ['GET', '/api/products', ALL, ({ db, user }) =>
+  ['GET', '/api/products', ['sales.create', 'products.manage', 'stock.manage'], ({ db, user }) =>
     db.prepare('SELECT * FROM products WHERE active = 1 ORDER BY name').all().map((p) => productOut(p, user))],
-  ['POST', '/api/products', BOSS, ({ db, body }) => {
+  ['POST', '/api/products', ['products.manage'], ({ db, body }) => {
     const r = db.prepare('INSERT INTO products (name, kind, unit, price, cost, min_stock_m) VALUES (?, ?, ?, ?, ?, ?)')
       .run(...productInput(body));
     return { id: Number(r.lastInsertRowid) };
   }],
-  ['PUT', '/api/products/:id', BOSS, ({ db, body, params }) => {
+  ['PUT', '/api/products/:id', ['products.manage'], ({ db, body, params }) => {
     const p = find(db, 'products', params.id);
     db.prepare('UPDATE products SET name = ?, kind = ?, unit = ?, price = ?, cost = ?, min_stock_m = ? WHERE id = ?')
       .run(...productInput({ ...body, kind: p.kind }), p.id);
     return { ok: true };
   }],
-  ['DELETE', '/api/products/:id', BOSS, ({ db, params }) => {
+  ['DELETE', '/api/products/:id', ['products.manage'], ({ db, params }) => {
     db.prepare('UPDATE products SET active = 0 WHERE id = ?').run(find(db, 'products', params.id).id);
     return { ok: true };
   }],
-  ['POST', '/api/products/:id/stock', BOSS, ({ db, body, params, user }) => {
+  ['POST', '/api/products/:id/stock', ['stock.manage'], ({ db, body, params, user }) => {
     const p = find(db, 'products', params.id);
     if (p.kind !== 'goods') throw bad("Xizmatda ombor qoldig'i bo'lmaydi");
     const q = qty(body.qty, 'Miqdor', { allowNegative: true });
@@ -203,23 +245,23 @@ export const routes = [
     return { ok: true };
   }],
 
-  ['GET', '/api/customers', ALL, ({ db }) => db.prepare(`SELECT c.*,
+  ['GET', '/api/customers', ['sales.create', 'customers.manage'], ({ db }) => db.prepare(`SELECT c.*,
       COALESCE(SUM(s.total - s.paid), 0) debt FROM customers c
       LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'done'
       GROUP BY c.id ORDER BY c.name`).all()],
-  ['POST', '/api/customers', ALL, ({ db, body }) => {
+  ['POST', '/api/customers', ['customers.manage'], ({ db, body }) => {
     const r = db.prepare('INSERT INTO customers (name, phone) VALUES (?, ?)')
       .run(str(body.name, 'Ism'), str(body.phone, 'Telefon', { max: 30, required: false }));
     return { id: Number(r.lastInsertRowid) };
   }],
 
-  ['GET', '/api/sales', ALL, ({ db }) => db.prepare(`SELECT s.id, s.total, s.paid, s.status, s.created,
+  ['GET', '/api/sales', ['sales.create', 'sales.cancel'], ({ db }) => db.prepare(`SELECT s.id, s.total, s.paid, s.status, s.created,
       c.name customer, u.username seller,
       (SELECT group_concat(name || ' × ' || (qty_m / 1000.0), ', ') FROM sale_items WHERE sale_id = s.id) items
       FROM sales s LEFT JOIN customers c ON c.id = s.customer_id JOIN users u ON u.id = s.user_id
       ORDER BY s.id DESC LIMIT 200`).all()],
-  ['POST', '/api/sales', ALL, ({ db, body, user }) => createSale(db, body, user)],
-  ['POST', '/api/sales/:id/payments', ALL, ({ db, body, params, user }) => tx(db, () => {
+  ['POST', '/api/sales', ['sales.create'], ({ db, body, user }) => createSale(db, body, user)],
+  ['POST', '/api/sales/:id/payments', ['sales.create'], ({ db, body, params, user }) => tx(db, () => {
     const sale = find(db, 'sales', params.id);
     const amount = money(body.amount, 'Summa', { min: 1 });
     if (sale.status !== 'done' || amount > sale.total - sale.paid) throw bad("Summa qarzdan katta yoki sotuv bekor qilingan");
@@ -227,7 +269,7 @@ export const routes = [
     db.prepare('INSERT INTO payments (sale_id, amount, user_id) VALUES (?, ?, ?)').run(sale.id, amount, user.id);
     return { ok: true };
   })],
-  ['POST', '/api/sales/:id/cancel', BOSS, ({ db, params, user }) => tx(db, () => {
+  ['POST', '/api/sales/:id/cancel', ['sales.cancel'], ({ db, params, user }) => tx(db, () => {
     const sale = find(db, 'sales', params.id);
     if (sale.status !== 'done') throw bad('Sotuv allaqachon bekor qilingan');
     const moves = db.prepare('SELECT product_id, qty_m FROM stock_moves WHERE sale_id = ?').all(sale.id);
@@ -240,31 +282,75 @@ export const routes = [
     return { ok: true };
   })],
 
-  ['GET', '/api/expenses', BOSS, ({ db }) => db.prepare('SELECT * FROM expenses ORDER BY id DESC LIMIT 200').all()],
-  ['POST', '/api/expenses', BOSS, ({ db, body, user }) => {
+  ['GET', '/api/expenses', ['expenses.manage'], ({ db }) => db.prepare('SELECT * FROM expenses ORDER BY id DESC LIMIT 200').all()],
+  ['POST', '/api/expenses', ['expenses.manage'], ({ db, body, user }) => {
     db.prepare('INSERT INTO expenses (category, amount, note, user_id) VALUES (?, ?, ?, ?)').run(
       str(body.category, 'Turkum', { max: 60 }), money(body.amount, 'Summa', { min: 1 }),
       str(body.note, 'Izoh', { required: false }), user.id);
     return { ok: true };
   }],
 
-  ['GET', '/api/users', ADMIN, ({ db }) => db.prepare('SELECT id, username, role, active FROM users').all()],
-  ['POST', '/api/users', ADMIN, ({ db, body }) => {
+  ['POST', '/api/password', ANY, ({ db, body, user, token }) => {
+    const row = find(db, 'users', user.id);
+    if (typeof body.old !== 'string' || !checkPassword(body.old, row.password)) throw bad("Eski parol noto'g'ri");
+    db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashPassword(passwordInput(body.password)), user.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token <> ?').run(user.id, token);
+    return { ok: true };
+  }],
+
+  ['GET', '/api/users', ['users.manage'], ({ db }) => db.prepare(`SELECT u.id, u.username, u.role, u.active,
+      COALESCE(r.title, 'Super admin') role_title FROM users u LEFT JOIN roles r ON r.key = u.role ORDER BY u.id`).all()],
+  ['POST', '/api/users', ['users.manage'], ({ db, body, user }) => {
     const { username, password } = userInput(body);
-    if (!ALL.includes(body.role)) throw bad("Rol noto'g'ri");
+    assertCanGrant(db, user, body.role);
     if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw bad('Bu login band');
     db.prepare('INSERT INTO users (username, password, role) VALUES (?, ?, ?)')
       .run(username, hashPassword(password), body.role);
     return { ok: true };
   }],
-  ['POST', '/api/users/:id/toggle', ADMIN, ({ db, params, user }) => {
-    const target = find(db, 'users', params.id);
-    if (target.id === user.id) throw bad("O'zingizni o'chira olmaysiz");
+  ['PUT', '/api/users/:id', ['users.manage'], ({ db, body, params, user }) => {
+    const target = staffTarget(db, user, params.id);
+    if (body.role != null) {
+      assertCanGrant(db, user, body.role);
+      db.prepare('UPDATE users SET role = ? WHERE id = ?').run(body.role, target.id);
+    }
+    if (body.password != null) {
+      db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashPassword(passwordInput(body.password)), target.id);
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+    }
+    return { ok: true };
+  }],
+  ['POST', '/api/users/:id/toggle', ['users.manage'], ({ db, params, user }) => {
+    const target = staffTarget(db, user, params.id);
     db.prepare('UPDATE users SET active = ? WHERE id = ?').run(target.active ? 0 : 1, target.id);
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
     return { ok: true };
   }],
-  ['PUT', '/api/settings', ADMIN, ({ db, body }) => {
+
+  ['GET', '/api/roles', ['users.manage'], ({ db }) => ({
+    permissions: PERMISSIONS,
+    roles: db.prepare('SELECT * FROM roles ORDER BY rowid').all().map((r) => ({ ...r, perms: JSON.parse(r.perms) })),
+  })],
+  ['POST', '/api/roles', [SUPER], ({ db, body }) => {
+    const [title, perms] = roleInput(body);
+    uniqueTitle(db, title);
+    db.prepare('INSERT INTO roles VALUES (?, ?, ?)').run(`r${randomBytes(6).toString('hex')}`, title, perms);
+    return { ok: true };
+  }],
+  ['PUT', '/api/roles/:key', [SUPER], ({ db, body, params }) => {
+    if (!rolePerms(db, params.key)) throw new HttpError(404, 'Topilmadi');
+    const [title, perms] = roleInput(body);
+    uniqueTitle(db, title, params.key);
+    db.prepare('UPDATE roles SET title = ?, perms = ? WHERE key = ?').run(title, perms, params.key);
+    return { ok: true };
+  }],
+  ['DELETE', '/api/roles/:key', [SUPER], ({ db, params }) => {
+    if (db.prepare('SELECT 1 FROM users WHERE role = ?').get(params.key)) throw bad('Bu lavozimda xodim bor');
+    db.prepare('DELETE FROM roles WHERE key = ?').run(params.key);
+    return { ok: true };
+  }],
+
+  ['PUT', '/api/settings', ['settings.manage'], ({ db, body }) => {
     const b = businessInput(body);
     setSetting(db, 'business_name', b.name);
     setSetting(db, 'business_type', b.type);

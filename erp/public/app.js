@@ -48,7 +48,9 @@ const WORDS = {
 };
 const TYPE_NAMES = { shop: "Do'kon / savdo", service: 'Xizmat ko‘rsatish', production: 'Ishlab chiqarish', education: "O'quv markazi", restaurant: 'Restoran / kafe', other: 'Boshqa' };
 const words = () => WORDS[state.business_type] ?? WORDS.other;
-const boss = () => state.user.role !== 'cashier';
+const can = (perm) => state.user.perms.includes(perm);
+const isSuper = () => state.user.role === 'superadmin';
+const allowedPage = (p) => (!p.super || isSuper()) && (!p.perms || p.perms.some(can));
 
 const field = (label, name, props = {}) => h('label', {}, label, h('input', { name, required: true, ...props }));
 const select = (label, name, options, value) => {
@@ -73,30 +75,37 @@ const PAGES = {
   dashboard: { title: () => 'Dashboard', async view() {
     const d = await api('/dashboard');
     const stat = (label, value) => h('div', { className: 'card' }, h('small', {}, label), h('b', {}, value));
+    const profit = d.net_profit != null;
     const max = Math.max(1, ...(d.days ?? []).map((x) => x.total));
     return [
       h('div', { className: 'cards' },
-        stat(`Bugun (${d.today.count} ta)`, sum(d.today.total)),
-        stat('Shu oy tushumi', sum(d.month_total)),
-        stat('Mijozlar qarzi', sum(d.debt)),
-        boss() && stat('Yalpi foyda (oy)', sum(d.gross_profit)),
-        boss() && stat('Xarajat (oy)', sum(d.expenses)),
-        boss() && stat('Sof foyda (oy)', sum(d.net_profit))),
+        d.today && [
+          stat(`Bugun (${d.today.count} ta)`, sum(d.today.total)),
+          stat('Shu oy tushumi', sum(d.month_total)),
+          stat('Mijozlar qarzi', sum(d.debt)),
+        ],
+        profit && [
+          stat('Yalpi foyda (oy)', sum(d.gross_profit)),
+          stat('Xarajat (oy)', sum(d.expenses)),
+          stat('Sof foyda (oy)', sum(d.net_profit)),
+        ]),
       d.days && card('Oxirgi 14 kun', h('div', { className: 'bars' }, d.days.map((x) => {
         const bar = h('div', { title: `${x.day}: ${sum(x.total)}` });
         bar.style.height = `${(x.total / max) * 100}%`;
         return bar;
       }))),
       d.top && card('Eng ko‘p tushum (oy)', table(['Nomi', 'Miqdor', 'Summa'], d.top.map((t) => [t.name, t.qty, sum(t.total)]))),
-      card('Tugayotgan mahsulotlar', table(['Nomi', 'Qoldiq'], d.low_stock.map((p) => [p.name, h('span', { className: 'low' }, `${p.stock} ${p.unit}`)]))),
+      d.low_stock && card('Tugayotgan mahsulotlar', table(['Nomi', 'Qoldiq'], d.low_stock.map((p) => [p.name, h('span', { className: 'low' }, `${p.stock} ${p.unit}`)]))),
     ];
   } },
 
-  sale: { title: () => words()[2], async view() {
-    const [products, customers, sales] = await Promise.all([api('/products'), api('/customers'), api('/sales')]);
+  sale: { title: () => words()[2], perms: ['sales.create', 'sales.cancel'], async view() {
+    const sells = can('sales.create');
+    const [products, customers, sales] = await Promise.all(
+      sells ? [api('/products'), api('/customers'), api('/sales')] : [[], [], api('/sales')]);
     const total = cart.reduce((s, c) => s + Math.round(c.price * c.qty), 0);
     return [
-      card('Savatga qo‘shish', products.length ? form([
+      sells && card('Savatga qo‘shish', products.length ? form([
         select('Nomi', 'id', products.map((p) => [p.id, `${p.name} — ${sum(p.price)}${p.kind === 'goods' ? ` (${p.stock} ${p.unit})` : ''}`])),
         field('Miqdor', 'qty', { type: 'number', step: '0.001', min: '0.001', value: '1' }),
       ], "Qo'shish", async ({ id, qty }) => {
@@ -121,11 +130,11 @@ const PAGES = {
         return [s.id, when(s.created), s.items, s.customer ?? '—', sum(s.total),
           done ? (debt ? h('span', { className: 'low' }, sum(debt)) : '—') : 'Bekor qilingan',
           done && [
-            debt > 0 && btn("To'lov", async () => {
+            sells && debt > 0 && btn("To'lov", async () => {
               const amount = prompt("To'lov summasi", String(debt));
               if (amount) { await api(`/sales/${s.id}/payments`, 'POST', { amount: Number(amount) }); await render(); }
             }),
-            boss() && btn('Bekor qilish', async () => {
+            can('sales.cancel') && btn('Bekor qilish', async () => {
               if (confirm(`№${s.id} sotuv bekor qilinsinmi?`)) { await api(`/sales/${s.id}/cancel`, 'POST', {}); await render(); }
             }),
           ]];
@@ -133,10 +142,10 @@ const PAGES = {
     ];
   } },
 
-  products: { title: () => words()[0], async view() {
+  products: { title: () => words()[0], perms: ['sales.create', 'products.manage', 'stock.manage'], async view() {
     const products = await api('/products');
     return [
-      boss() && card("Yangi qo'shish", form([
+      can('products.manage') && card("Yangi qo'shish", form([
         field('Nomi', 'name'),
         select('Turi', 'kind', [['goods', 'Tovar (omborda)'], ['service', 'Xizmat']], state.business_type === 'service' || state.business_type === 'education' ? 'service' : 'goods'),
         field('Birlik', 'unit', { value: 'dona' }),
@@ -146,32 +155,34 @@ const PAGES = {
       ], 'Saqlash', async (data) => { await api('/products', 'POST', data); await render(); })),
       card('Ro‘yxat', table(['Nomi', 'Narx', 'Qoldiq', ''], products.map((p) => [p.name, sum(p.price),
         p.kind === 'service' ? 'Xizmat' : h('span', { className: p.stock <= p.min_stock ? 'low' : '' }, `${p.stock} ${p.unit}`),
-        boss() && [
-          p.kind === 'goods' && btn('Kirim / chiqim', async () => {
+        [
+          can('stock.manage') && p.kind === 'goods' && btn('Kirim / chiqim', async () => {
             const qty = prompt("Miqdor (chiqim uchun manfiy son)");
             if (qty) { await api(`/products/${p.id}/stock`, 'POST', { qty: Number(qty.replace(',', '.')) }); await render(); }
           }),
-          btn('Narx', async () => {
-            const price = prompt('Yangi narx', String(p.price));
-            if (price) { await api(`/products/${p.id}`, 'PUT', { ...p, price: Number(price) }); await render(); }
-          }),
-          btn("O'chirish", async () => {
-            if (confirm(`"${p.name}" ro'yxatdan olinsinmi?`)) { await api(`/products/${p.id}`, 'DELETE', {}); await render(); }
-          }),
+          can('products.manage') && [
+            btn('Narx', async () => {
+              const price = prompt('Yangi narx', String(p.price));
+              if (price) { await api(`/products/${p.id}`, 'PUT', { ...p, price: Number(price) }); await render(); }
+            }),
+            btn("O'chirish", async () => {
+              if (confirm(`"${p.name}" ro'yxatdan olinsinmi?`)) { await api(`/products/${p.id}`, 'DELETE', {}); await render(); }
+            }),
+          ],
         ]]))),
     ];
   } },
 
-  customers: { title: () => words()[1], async view() {
+  customers: { title: () => words()[1], perms: ['sales.create', 'customers.manage'], async view() {
     const customers = await api('/customers');
     return [
-      card("Yangi qo'shish", form([field('Ism', 'name'), field('Telefon', 'phone', { required: false, type: 'tel' })],
+      can('customers.manage') && card("Yangi qo'shish", form([field('Ism', 'name'), field('Telefon', 'phone', { required: false, type: 'tel' })],
         'Saqlash', async (data) => { await api('/customers', 'POST', data); await render(); })),
       card('Ro‘yxat', table(['Ism', 'Telefon', 'Qarz'], customers.map((c) => [c.name, c.phone || '—', c.debt ? h('span', { className: 'low' }, sum(c.debt)) : '—']))),
     ];
   } },
 
-  expenses: { title: () => 'Xarajatlar', roles: ['admin', 'manager'], async view() {
+  expenses: { title: () => 'Xarajatlar', perms: ['expenses.manage'], async view() {
     const rows = await api('/expenses');
     return [
       card('Yangi xarajat', form([
@@ -183,28 +194,76 @@ const PAGES = {
     ];
   } },
 
-  settings: { title: () => 'Sozlamalar', roles: ['admin'], async view() {
-    const users = await api('/users');
+  staff: { title: () => 'Xodimlar', perms: ['users.manage'], async view() {
+    const [users, { roles }] = await Promise.all([api('/users'), api('/roles')]);
+    // Faqat o'z vakolati doirasidagi lavozimlarni berish mumkin.
+    const grantable = roles.filter((r) => r.perms.every(can));
+    const options = grantable.map((r) => [r.key, r.title]);
+    const manageable = (u) => u.id !== state.user.id && grantable.some((r) => r.key === u.role);
     return [
-      card('Biznes', form([
-        field('Nomi', 'business_name', { value: state.business_name }),
-        select('Turi', 'business_type', Object.entries(TYPE_NAMES), state.business_type),
-      ], 'Saqlash', async (data) => { await api('/settings', 'PUT', data); await start(); })),
-      card('Yangi foydalanuvchi', form([
+      card('Yangi xodim', form([
         field('Login', 'username'),
         field('Parol (kamida 8 belgi)', 'password', { type: 'password', minLength: 8 }),
-        select('Rol', 'role', [['cashier', 'Kassir'], ['manager', 'Menejer'], ['admin', 'Administrator']]),
+        select('Lavozim', 'role', options),
       ], "Qo'shish", async (data) => { await api('/users', 'POST', data); await render(); })),
-      card('Foydalanuvchilar', table(['Login', 'Rol', 'Holat', ''], users.map((u) => [u.username, u.role, u.active ? 'Faol' : "O'chirilgan",
-        u.username !== state.user.username && btn(u.active ? "O'chirish" : 'Yoqish', async () => { await api(`/users/${u.id}/toggle`, 'POST', {}); await render(); })]))),
+      card('Xodimlar', table(['Login', 'Lavozim', 'Holat', ''], users.map((u) => {
+        let role = u.role_title;
+        if (manageable(u)) {
+          role = h('select', { onchange: (e) => run(async () => { await api(`/users/${u.id}`, 'PUT', { role: e.target.value }); await render(); }) },
+            options.map(([v, t]) => h('option', { value: v }, t)));
+          role.value = u.role;
+        }
+        return [u.username, role, u.active ? 'Faol' : "O'chirilgan", manageable(u) && [
+          btn(u.active ? "O'chirish" : 'Yoqish', async () => { await api(`/users/${u.id}/toggle`, 'POST', {}); await render(); }),
+          btn('Yangi parol', async () => {
+            const password = prompt(`${u.username} uchun yangi parol (kamida 8 belgi)`);
+            if (password) await api(`/users/${u.id}`, 'PUT', { password });
+          }),
+        ]];
+      }))),
     ];
+  } },
+
+  roles: { title: () => 'Lavozimlar', super: true, async view() {
+    const { roles, permissions } = await api('/roles');
+    const editor = (role) => h('form', { onsubmit: (e) => {
+      e.preventDefault();
+      const data = new FormData(e.target);
+      run(async () => {
+        const body = { title: data.get('title'), perms: data.getAll('perm') };
+        await api(role ? `/roles/${role.key}` : '/roles', role ? 'PUT' : 'POST', body);
+        await render();
+      });
+    } },
+    field('Lavozim nomi', 'title', { value: role?.title ?? '' }),
+    h('div', { className: 'checks' }, Object.entries(permissions).map(([key, title]) => h('label', {},
+      h('input', { type: 'checkbox', name: 'perm', value: key, checked: role?.perms.includes(key) ?? false }), title))),
+    h('button', {}, role ? 'Saqlash' : "Lavozim qo'shish"),
+    role && btn("O'chirish", async () => {
+      if (confirm(`"${role.title}" lavozimi o'chirilsinmi?`)) { await api(`/roles/${role.key}`, 'DELETE', {}); await render(); }
+    }));
+    return [card('Yangi lavozim', editor()), ...roles.map((r) => card(r.title, editor(r)))];
+  } },
+
+  settings: { title: () => 'Sozlamalar', perms: ['settings.manage'], async view() {
+    return [card('Biznes', form([
+      field('Nomi', 'business_name', { value: state.business_name }),
+      select('Turi', 'business_type', Object.entries(TYPE_NAMES), state.business_type),
+    ], 'Saqlash', async (data) => { await api('/settings', 'PUT', data); await start(); }))];
+  } },
+
+  profile: { title: () => 'Parolim', async view() {
+    return [card(`${state.user.username} — ${state.user.role_title}`, form([
+      field('Eski parol', 'old', { type: 'password', autocomplete: 'current-password' }),
+      field('Yangi parol (kamida 8 belgi)', 'password', { type: 'password', minLength: 8, autocomplete: 'new-password' }),
+    ], "O'zgartirish", async (data) => { await api('/password', 'POST', data); await render(); }))];
   } },
 };
 
 let renderId = 0;
 async function render() {
   const id = ++renderId;
-  const allowed = Object.entries(PAGES).filter(([, p]) => !p.roles || p.roles.includes(state.user.role));
+  const allowed = Object.entries(PAGES).filter(([, p]) => allowedPage(p));
   const current = allowed.some(([k]) => k === page) ? PAGES[page] : PAGES.dashboard;
   const content = await current.view();
   if (id !== renderId) return;
