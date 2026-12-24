@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS sales (
   id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id),
   total INTEGER NOT NULL, paid INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('done','cancelled')),
+  returned INTEGER NOT NULL DEFAULT 0,
   user_id INTEGER NOT NULL, created TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS sale_items (
   id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id),
@@ -38,6 +39,17 @@ CREATE TABLE IF NOT EXISTS sale_items (
   qty_m INTEGER NOT NULL, price INTEGER NOT NULL, cost INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS payments (
   id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id),
+  amount INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  method TEXT NOT NULL DEFAULT 'cash', shift_id INTEGER,
+  created TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS shifts (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+  opening_cash INTEGER NOT NULL, expected_cash INTEGER, counted_cash INTEGER,
+  opened TEXT NOT NULL DEFAULT (datetime('now')), closed TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_shift ON shifts(user_id) WHERE closed IS NULL;
+CREATE TABLE IF NOT EXISTS returns (
+  id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id),
+  sale_item_id INTEGER NOT NULL REFERENCES sale_items(id), qty_m INTEGER NOT NULL,
   amount INTEGER NOT NULL, user_id INTEGER NOT NULL,
   created TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS expenses (
@@ -52,6 +64,14 @@ export function openDb(path) {
   migrate(db);
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  addColumn(db, 'sales', 'returned', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'payments', 'method', "TEXT NOT NULL DEFAULT 'cash'");
+  addColumn(db, 'payments', 'shift_id', 'INTEGER');
+  // Qaytarilganlarni ayirgandan keyingi sotuv qatorlari (hisobotlar uchun).
+  db.exec(`CREATE VIEW IF NOT EXISTS sold_lines AS
+    SELECT i.sale_id, i.product_id, i.name, i.price, i.cost, s.created,
+      i.qty_m - COALESCE((SELECT SUM(qty_m) FROM returns r WHERE r.sale_item_id = i.id), 0) qty_m
+    FROM sale_items i JOIN sales s ON s.id = i.sale_id WHERE s.status = 'done'`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_super ON users(role) WHERE role = '${SUPER}'`);
   if (!db.prepare('SELECT 1 FROM roles LIMIT 1').get()) {
     const add = db.prepare('INSERT INTO roles VALUES (?, ?, ?)');
@@ -73,6 +93,11 @@ function migrate(db) {
     ALTER TABLE users_new RENAME TO users;
     UPDATE users SET role = '${SUPER}', active = 1
       WHERE id = (SELECT MIN(id) FROM users WHERE role = 'admin');`));
+}
+
+function addColumn(db, table, column, type) {
+  if (!db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column))
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
 }
 
 export function tx(db, fn) {

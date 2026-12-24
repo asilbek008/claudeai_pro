@@ -2,7 +2,7 @@
 export const PERMISSIONS = {
   'sales.create': 'Sotish va qarz qabul qilish',
   'sales.price': "Sotuvda narxni o'zgartirish",
-  'sales.cancel': 'Sotuvni bekor qilish',
+  'sales.cancel': 'Qaytarish va bekor qilish',
   'customers.manage': "Mijoz qo'shish",
   'products.manage': 'Mahsulot, narx va tannarx',
   'stock.manage': 'Ombor kirim-chiqimi',

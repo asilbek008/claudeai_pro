@@ -47,6 +47,8 @@ const WORDS = {
   other: ['Mahsulot va xizmatlar', 'Mijozlar', 'Sotuv'],
 };
 const TYPE_NAMES = { shop: "Do'kon / savdo", service: 'Xizmat ko‘rsatish', production: 'Ishlab chiqarish', education: "O'quv markazi", restaurant: 'Restoran / kafe', other: 'Boshqa' };
+const METHOD_OPTIONS = [['cash', 'Naqd'], ['card', 'Karta'], ['transfer', "O'tkazma"]];
+let returning = null; // qaytarish oynasi ochilgan sotuv raqami
 const words = () => WORDS[state.business_type] ?? WORDS.other;
 const can = (perm) => state.user.perms.includes(perm);
 const isSuper = () => state.user.role === 'superadmin';
@@ -103,8 +105,31 @@ const PAGES = {
     const sells = can('sales.create');
     const [products, customers, sales] = await Promise.all(
       sells ? [api('/products'), api('/customers'), api('/sales')] : [[], [], api('/sales')]);
+    const { current } = await api('/shifts').catch(() => ({ current: null }));
+    const lines = returning ? await api(`/sales/${returning}`) : null;
     const total = cart.reduce((s, c) => s + Math.round(c.price * c.qty), 0);
     return [
+      card(current ? `Smena ochiq — kassada ${sum(current.cash)}` : 'Smena yopiq (naqd savdo uchun oching)', current
+        ? form([field('Kassada sanalgan pul', 'counted_cash', { type: 'number', min: '0' })], 'Smenani yopish', async (data) => {
+          if (!confirm('Smena yopilsinmi?')) return;
+          const res = await api('/shifts/close', 'POST', data);
+          await render();
+          toast(res.difference === 0 ? 'Kassa to‘g‘ri chiqdi' : `Farq: ${sum(res.difference)}`);
+        })
+        : form([field("Boshlang'ich pul", 'opening_cash', { type: 'number', min: '0', value: '0' })], 'Smenani ochish',
+          async (data) => { await api('/shifts/open', 'POST', data); await render(); })),
+      lines && card(`№${returning} sotuvdan qaytarish`,
+        form([
+          select('Mahsulot', 'item_id', lines.filter((l) => l.left > 0).map((l) => [l.id, `${l.name} — qolgan ${l.left}`])),
+          field('Miqdor', 'qty', { type: 'number', step: '0.001', min: '0.001' }),
+          select('Pul qaytarish turi', 'method', METHOD_OPTIONS),
+        ], 'Qaytarish', async (data) => {
+          const res = await api(`/sales/${returning}/return`, 'POST', data);
+          returning = null;
+          await render();
+          toast(res.refund ? `Mijozga qaytaring: ${sum(res.refund)}` : 'Qarzdan ayirildi');
+        }),
+        btn('Yopish', async () => { returning = null; await render(); })),
       sells && card('Savatga qo‘shish', products.length ? form([
         select('Nomi', 'id', products.map((p) => [p.id, `${p.name} — ${sum(p.price)}${p.kind === 'goods' ? ` (${p.stock} ${p.unit})` : ''}`])),
         field('Miqdor', 'qty', { type: 'number', step: '0.001', min: '0.001', value: '1' }),
@@ -119,23 +144,34 @@ const PAGES = {
         form([
           select('Mijoz', 'customer_id', [['', '— tanlanmagan —'], ...customers.map((c) => [c.id, c.name])]),
           field("To'langan summa", 'paid', { type: 'number', min: '0', max: String(total), value: String(total) }),
-        ], 'Rasmiylashtirish', async ({ customer_id, paid }) => {
-          await api('/sales', 'POST', { customer_id, paid: Number(paid), items: cart.map(({ product_id, qty }) => ({ product_id, qty })) });
+          select("To'lov turi", 'method', METHOD_OPTIONS),
+        ], 'Rasmiylashtirish', async ({ customer_id, paid, method }) => {
+          await api('/sales', 'POST', { customer_id, method, paid: Number(paid), items: cart.map(({ product_id, qty }) => ({ product_id, qty })) });
           cart = [];
           await render();
         })),
       card('Tarix', table(['№', 'Vaqt', 'Tarkibi', 'Mijoz', 'Summa', 'Qarz', ''], sales.map((s) => {
-        const debt = s.total - s.paid;
+        const debt = s.total - s.returned - s.paid;
         const done = s.status === 'done';
-        return [s.id, when(s.created), s.items, s.customer ?? '—', sum(s.total),
+        const payDebt = async (method, label) => {
+          const amount = prompt(`${label} orqali to'lov summasi`, String(debt));
+          if (amount) { await api(`/sales/${s.id}/payments`, 'POST', { amount: Number(amount), method }); await render(); }
+        };
+        return [s.id, when(s.created), s.items, s.customer ?? '—',
+          s.returned && done ? `${sum(s.total - s.returned)} (qaytdi: ${sum(s.returned)})` : sum(s.total),
           done ? (debt ? h('span', { className: 'low' }, sum(debt)) : '—') : 'Bekor qilingan',
           done && [
-            sells && debt > 0 && btn("To'lov", async () => {
-              const amount = prompt("To'lov summasi", String(debt));
-              if (amount) { await api(`/sales/${s.id}/payments`, 'POST', { amount: Number(amount) }); await render(); }
+            sells && debt > 0 && METHOD_OPTIONS.map(([method, label]) => btn(`${label} to'lov`, () => payDebt(method, label))),
+            can('sales.cancel') && s.total > s.returned && btn('Qaytarish', async () => {
+              returning = s.id;
+              await render();
+              window.scrollTo(0, 0);
             }),
             can('sales.cancel') && btn('Bekor qilish', async () => {
-              if (confirm(`№${s.id} sotuv bekor qilinsinmi?`)) { await api(`/sales/${s.id}/cancel`, 'POST', {}); await render(); }
+              if (confirm(`№${s.id} sotuv bekor qilinsinmi? To'langan pul naqd qaytariladi.`)) {
+                await api(`/sales/${s.id}/cancel`, 'POST', {});
+                await render();
+              }
             }),
           ]];
       }))),
@@ -249,7 +285,18 @@ const PAGES = {
     return [card('Biznes', form([
       field('Nomi', 'business_name', { value: state.business_name }),
       select('Turi', 'business_type', Object.entries(TYPE_NAMES), state.business_type),
-    ], 'Saqlash', async (data) => { await api('/settings', 'PUT', data); await start(); }))];
+    ], 'Saqlash', async (data) => { await api('/settings', 'PUT', data); await start(); })),
+    isSuper() && card('Zaxira nusxa', h('p', {}, 'Har kuni avtomatik olinadi.'), btn('Hozir zaxira olish', async () => {
+      const { name } = await api('/backup', 'POST', {});
+      toast(`Zaxira saqlandi: ${name}`);
+    }))];
+  } },
+
+  shifts: { title: () => 'Smenalar', perms: ['sales.create', 'profit.view'], async view() {
+    const { history } = await api('/shifts');
+    return [card('Yopilgan smenalar', table(['Xodim', 'Ochilgan', 'Yopilgan', "Boshlang'ich", 'Kutilgan', 'Sanalgan', 'Farq'],
+      history.map((x) => [x.username, when(x.opened), when(x.closed), sum(x.opening_cash), sum(x.expected_cash), sum(x.counted_cash),
+        h('span', { className: x.counted_cash === x.expected_cash ? '' : 'low' }, sum(x.counted_cash - x.expected_cash))])))];
   } },
 
   profile: { title: () => 'Parolim', async view() {
@@ -270,7 +317,7 @@ async function render() {
   root.replaceChildren(h('div', { className: 'layout' },
     h('nav', {}, h('h2', {}, state.business_name),
       allowed.map(([k, p]) => h('button', { className: k === page ? 'active' : '', onclick: () => { page = k; run(render); } }, p.title())),
-      btn('Chiqish', async () => { await api('/logout', 'POST', {}); cart = []; page = 'dashboard'; await start(); })),
+      btn('Chiqish', async () => { await api('/logout', 'POST', {}); cart = []; returning = null; page = 'dashboard'; await start(); })),
     h('main', {}, h('h1', {}, current.title()), content.filter(Boolean))));
 }
 

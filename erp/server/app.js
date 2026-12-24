@@ -32,7 +32,7 @@ async function readBody(req) {
   throw bad("JSON noto'g'ri");
 }
 
-export function createApp(db) {
+export function createApp(db, { backupDir } = {}) {
   return createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -71,7 +71,7 @@ export function createApp(db) {
       const body = req.method === 'GET' ? {} : await readBody(req);
       const setSession = (value) => res.setHeader('Set-Cookie',
         `sid=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${value ? 43200 : 0}`);
-      send(200, route.handler({ db, body, user, token, setSession, params: params.groups ?? {} }));
+      send(200, route.handler({ db, backupDir, body, user, token, setSession, params: params.groups ?? {} }));
     } catch (e) {
       if (e instanceof HttpError) return send(e.status, { error: e.message });
       console.error(e);

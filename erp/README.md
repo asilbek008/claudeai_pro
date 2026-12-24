@@ -13,7 +13,13 @@ npm test
 ```
 
 Birinchi ochilganda biznes nomi, turi va super admin paroli so'raladi.
-Ma'lumotlar `data/erp.db` faylida saqlanadi (gitga qo'shilmaydi) — undan zaxira nusxa oling.
+Ma'lumotlar `data/erp.db` faylida saqlanadi (gitga qo'shilmaydi).
+
+### Zaxira va tiklash
+
+Nusxalar `data/backups/` papkasiga tushadi. Ular shu diskning o'zida, shuning uchun boshqa
+diskka yozish uchun `ERP_BACKUP_DIR` ni ko'rsating. Tiklash: serverni to'xtating, kerakli
+nusxani `data/erp.db` o'rniga ko'chiring va serverni qayta ishga tushiring.
 
 Tizim hozircha shu kompyuterda ishlashga mo'ljallangan. Internetga chiqarishdan oldin
 HTTPS va kirishga urinishlarni cheklash qo'shilishi shart.
@@ -26,10 +32,14 @@ HTTPS va kirishga urinishlarni cheklash qo'shilishi shart.
 - Mahsulot va xizmatlar, ombor kirim-chiqimi, kam qoldiq ogohlantirishi
 - Sotuv, qarzga sotish, qarzni to'lash, bekor qilish
 - Mijozlar va ularning qarzi
+- To'lov turlari: naqd, karta, o'tkazma
+- Kassa smenasi: naqd pul harakati faqat ochiq smenada, yopishda farq ko'rsatiladi
+- Qisman qaytarish: avval qarz kamayadi, ortig'i mijozga qaytariladi
+- Kunlik avtomatik zaxira nusxa (oxirgi 30 ta)
 - Xarajatlar va dashboard (tushum, foyda, 14 kunlik grafik)
 
 ## Keyingi bosqichlar
 
-2. Yetkazib beruvchilar va xaridlar, xodimlar va ish haqi, Excel eksport, chek chop etish
+2. Yetkazib beruvchilar va xaridlar, inventarizatsiya, chek chop etish, Excel eksport, xodimlar va ish haqi
 3. Telegram bot, shtrix-kod, filiallar, o'zbek/rus tillari
 4. Click / Payme, elektron hisob-faktura, AI yordamchi, talab prognozi

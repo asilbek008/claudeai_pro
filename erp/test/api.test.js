@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openDb } from '../server/db.js';
+import { backup } from '../server/backup.js';
 import { createApp } from '../server/app.js';
 
 test("to'liq oqim: sozlash, ombor, qarzga sotuv, bekor qilish, rollar", async (t) => {
@@ -39,6 +40,10 @@ test("to'liq oqim: sozlash, ombor, qarzga sotuv, bekor qilish, rollar", async (t
   assert.equal((await admin('/products')).data[0].stock, 10, 'xato sotuv omborni o‘zgartirmaydi');
 
   const items = [{ product_id: id, qty: 1.5 }];
+  assert.match((await admin('/sales', 'POST', { items })).data.error, /smenani oching/);
+  assert.equal((await admin('/products')).data[0].stock, 10);
+  await admin('/shifts/open', 'POST', { opening_cash: 50000 });
+  assert.equal((await admin('/shifts/open', 'POST', { opening_cash: 0 })).status, 400);
   assert.equal((await admin('/sales', 'POST', { items, paid: 0 })).status, 400, 'mijozsiz qarz yo‘q');
   const customer = (await admin('/customers', 'POST', { name: 'Ali' })).data.id;
   const sale = (await admin('/sales', 'POST', { items, paid: 2000, customer_id: customer })).data;
@@ -56,6 +61,7 @@ test("to'liq oqim: sozlash, ombor, qarzga sotuv, bekor qilish, rollar", async (t
   await admin('/users', 'POST', { username: 'kassa', password: 'kassa-paroli', role: 'cashier' });
   const cashier = client();
   await cashier('/login', 'POST', { username: 'kassa', password: 'kassa-paroli' });
+  await cashier('/shifts/open', 'POST', { opening_cash: 0 });
   assert.equal((await cashier('/expenses')).status, 403);
   assert.equal((await cashier('/products')).data[0].cost, undefined);
   assert.equal((await cashier('/dashboard')).data.net_profit, undefined);
@@ -67,6 +73,24 @@ test("to'liq oqim: sozlash, ombor, qarzga sotuv, bekor qilish, rollar", async (t
   assert.equal((await admin('/products')).data[0].stock, 9);
   dash = (await admin('/dashboard')).data;
   assert.equal(dash.debt, 0);
+
+  // Qisman qaytarish: avval qarz kamayadi, keyin pul qaytadi
+  const credit = (await admin('/sales', 'POST', { items: [{ product_id: id, qty: 3 }], paid: 16000, method: 'card', customer_id: customer })).data;
+  const [line] = (await admin(`/sales/${credit.id}`)).data;
+  const back = (q) => admin(`/sales/${credit.id}/return`, 'POST', { item_id: line.id, qty: q });
+  assert.equal((await back(4)).status, 400);
+  assert.deepEqual((await back(1)).data, { total: 8000, refund: 0 });
+  assert.equal((await admin('/dashboard')).data.debt, 0);
+  const cashBefore = (await admin('/shifts')).data.current.cash;
+  assert.deepEqual((await back(1)).data, { total: 8000, refund: 8000 });
+  assert.equal((await admin('/shifts')).data.current.cash, cashBefore - 8000);
+  assert.equal((await back(2)).status, 400, 'qolgani 1 ta');
+  assert.equal((await admin('/dashboard')).data.top[0].qty, 2);
+  const closed = (await admin('/shifts/close', 'POST', { counted_cash: cashBefore - 9000 })).data;
+  assert.equal(closed.difference, -1000);
+  assert.equal((await admin('/shifts')).data.history.length, 1);
+  assert.equal((await back(1)).status, 400, 'smenasiz naqd qaytarib bo‘lmaydi');
+  assert.equal((await cashier('/backup', 'POST', {})).status, 403);
 
   // Lavozimlar va super admin
   const users = (await admin('/users')).data;
@@ -112,4 +136,15 @@ test("eski bazadagi birinchi admin super adminga aylanadi", (t) => {
   const db = openDb(path);
   assert.deepEqual(db.prepare('SELECT role FROM users ORDER BY id').all().map((u) => u.role), ['superadmin', 'admin']);
   db.close();
+});
+
+test("zaxira nusxa olinadi va eskilari o'chiriladi", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'erp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = openDb(':memory:');
+  for (const day of [1, 2, 3]) backup(db, dir, { keep: 2, now: new Date(Date.UTC(2026, 0, day)) });
+  assert.deepEqual(readdirSync(dir).sort(), ['erp-2026-01-02.db', 'erp-2026-01-03.db']);
+  const copy = new DatabaseSync(join(dir, 'erp-2026-01-03.db'), { readOnly: true });
+  assert.equal(copy.prepare('SELECT COUNT(*) n FROM roles').get().n, 6);
+  copy.close();
 });
